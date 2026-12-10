@@ -111,10 +111,10 @@ Required:
 
 ## Import
 
-GitHub Repository Custom Properties can be imported using an ID made up of the organization name and repository name, separated by a `:` character, e.g.
+GitHub Repository Custom Properties can be imported using an ID made up of the organization name and repository name, separated by a `:` character. The organization must be the provider's configured owner (compared case-insensitively), e.g.
 
 ```shell
 terraform import github_repository_custom_properties.example <organization-name>:<repo-name>
 ```
 
-~> **Note:** When importing, the resource will only manage the properties that are explicitly defined in the configuration after import. Any other custom properties on the repository will remain unchanged and unmanaged by Terraform.
+~> **Note:** Import adopts every custom property that has a value on the repository, because the importer cannot see the configuration. If the configuration sets fewer properties, the next plan shows an in-place update that drops the others from state. Applying it sends only the configured properties, so the others keep their values on GitHub and stay unmanaged by Terraform.
