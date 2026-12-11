@@ -18,7 +18,7 @@ func resourceGithubRepositoryCustomProperties() *schema.Resource {
 		Update:      resourceGithubRepositoryCustomPropertiesCreateOrUpdate,
 		Delete:      resourceGithubRepositoryCustomPropertiesDelete,
 		Importer: &schema.ResourceImporter{
-			StateContext: schema.ImportStatePassthroughContext,
+			StateContext: resourceGithubRepositoryCustomPropertiesImport,
 		},
 
 		Schema: map[string]*schema.Schema{
@@ -230,6 +230,55 @@ func resourceGithubRepositoryCustomPropertiesDelete(d *schema.ResourceData, meta
 	}
 
 	return nil
+}
+
+// resourceGithubRepositoryCustomPropertiesImport seeds the property set, because Read refreshes only properties already in state.
+// See the Import section in docs/resources/repository_custom_properties.md.
+func resourceGithubRepositoryCustomPropertiesImport(ctx context.Context, d *schema.ResourceData, meta any) ([]*schema.ResourceData, error) {
+	client := meta.(*Owner).v3client
+
+	owner, repoName, err := parseCustomPropertiesID(d.Id())
+	if err != nil {
+		return nil, err
+	}
+
+	providerOwner := meta.(*Owner).name
+	if !strings.EqualFold(owner, providerOwner) {
+		return nil, fmt.Errorf("import owner %q must match the configured GitHub owner %q", owner, providerOwner)
+	}
+
+	allCustomProperties, _, err := client.Repositories.GetAllCustomPropertyValues(ctx, providerOwner, repoName)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read custom properties for repository %s: %w", repoName, err)
+	}
+
+	properties := make([]any, 0, len(allCustomProperties))
+	for _, prop := range allCustomProperties {
+		if prop.Value == nil {
+			continue
+		}
+		propertyValue, err := parseRepositoryCustomPropertyValueToStringSlice(prop)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse property %s for repository %s: %w", prop.PropertyName, repoName, err)
+		}
+		if len(propertyValue) == 0 {
+			continue
+		}
+		properties = append(properties, map[string]any{
+			"name":  prop.PropertyName,
+			"value": propertyValue,
+		})
+	}
+
+	if len(properties) == 0 {
+		return nil, fmt.Errorf("repository %s has no custom property values to import", repoName)
+	}
+
+	d.SetId(buildCustomPropertiesID(providerOwner, repoName))
+	_ = d.Set("repository_name", repoName)
+	_ = d.Set("property", properties)
+
+	return []*schema.ResourceData{d}, nil
 }
 
 // buildCustomPropertiesID creates an ID from owner and repository name

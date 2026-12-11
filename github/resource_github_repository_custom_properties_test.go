@@ -1,7 +1,9 @@
 package github
 
 import (
+	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/acctest"
@@ -82,6 +84,12 @@ func TestAccGithubRepositoryCustomProperties(t *testing.T) {
 						Config: config,
 						Check:  check,
 					},
+					{
+						ResourceName:      "github_repository_custom_properties.test",
+						ImportState:       true,
+						ImportStateId:     fmt.Sprintf("%s:tf-acc-test-%s", testOrganization, randomID),
+						ImportStateVerify: true,
+					},
 				},
 			})
 		}
@@ -98,4 +106,17 @@ func TestAccGithubRepositoryCustomProperties(t *testing.T) {
 			testCase(t, organization)
 		})
 	})
+}
+
+func TestResourceGithubRepositoryCustomPropertiesImportRejectsOtherOwner(t *testing.T) {
+	d := resourceGithubRepositoryCustomProperties().TestResourceData()
+	d.SetId("org-a:repo")
+
+	_, err := resourceGithubRepositoryCustomPropertiesImport(context.Background(), d, &Owner{name: "org-b"})
+	if err == nil {
+		t.Fatal("expected an error when the import owner differs from the provider owner")
+	}
+	if !strings.Contains(err.Error(), `import owner "org-a" must match the configured GitHub owner "org-b"`) {
+		t.Fatalf("unexpected error: %v", err)
+	}
 }
