@@ -37,6 +37,8 @@ type Owner struct {
 	v4client       *githubv4.Client
 	StopContext    context.Context
 	IsOrganization bool
+	// cpCache is the refresh snapshot of repository custom properties. nil means no cache.
+	cpCache *customPropertiesCache
 }
 
 // GHECDataResidencyMatch is a regex to match a GitHub Enterprise Cloud data residency URL:
@@ -186,6 +188,7 @@ func (c *Config) Meta() (any, error) {
 	owner.v4client = v4client
 	owner.v3client = v3client
 	owner.StopContext = context.Background()
+	owner.cpCache = &customPropertiesCache{}
 
 	_, err = c.ConfigureOwner(&owner)
 	if err != nil {

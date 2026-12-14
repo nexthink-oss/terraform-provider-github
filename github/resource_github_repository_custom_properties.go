@@ -125,6 +125,9 @@ func resourceGithubRepositoryCustomPropertiesCreateOrUpdate(d *schema.ResourceDa
 		customProperties = append(customProperties, customProperty)
 	}
 
+	// The refresh snapshot no longer reflects GitHub once this process writes.
+	meta.(*Owner).cpCache.disable()
+
 	// Update all properties for this repository in a single API call
 	_, err = client.Repositories.CreateOrUpdateCustomProperties(ctx, owner, repoName, customProperties)
 	if err != nil {
@@ -133,10 +136,18 @@ func resourceGithubRepositoryCustomPropertiesCreateOrUpdate(d *schema.ResourceDa
 
 	d.SetId(buildCustomPropertiesID(owner, repoName))
 
-	return resourceGithubRepositoryCustomPropertiesRead(d, meta)
+	// Read back from the repository itself, never from the refresh snapshot.
+	return readGithubRepositoryCustomProperties(d, meta, false)
 }
 
 func resourceGithubRepositoryCustomPropertiesRead(d *schema.ResourceData, meta any) error {
+	return readGithubRepositoryCustomProperties(d, meta, true)
+}
+
+// readGithubRepositoryCustomProperties refreshes the state of the resource. With useSnapshot it is served from the
+// organization-wide snapshot when that has the repository (see customPropertiesCache), otherwise from the
+// repository's own endpoint.
+func readGithubRepositoryCustomProperties(d *schema.ResourceData, meta any, useSnapshot bool) error {
 	client := meta.(*Owner).v3client
 	ctx := context.Background()
 
@@ -156,9 +167,16 @@ func resourceGithubRepositoryCustomPropertiesRead(d *schema.ResourceData, meta a
 	}
 
 	// Read actual properties from GitHub
-	allCustomProperties, _, err := client.Repositories.GetAllCustomPropertyValues(ctx, owner, repoName)
-	if err != nil {
-		return fmt.Errorf("failed to read custom properties for repository %s: %w", repoName, err)
+	var allCustomProperties []*github.CustomPropertyValue
+	fromSnapshot := false
+	if useSnapshot && meta.(*Owner).IsOrganization && strings.EqualFold(owner, meta.(*Owner).name) {
+		allCustomProperties, fromSnapshot = meta.(*Owner).cpCache.lookup(ctx, client, owner, repoName)
+	}
+	if !fromSnapshot {
+		allCustomProperties, _, err = client.Repositories.GetAllCustomPropertyValues(ctx, owner, repoName)
+		if err != nil {
+			return fmt.Errorf("failed to read custom properties for repository %s: %w", repoName, err)
+		}
 	}
 
 	// Filter to only the properties we're managing
@@ -222,6 +240,8 @@ func resourceGithubRepositoryCustomPropertiesDelete(d *schema.ResourceData, meta
 
 		customProperties = append(customProperties, customProperty)
 	}
+
+	meta.(*Owner).cpCache.disable()
 
 	// Remove all properties for this repository in a single API call
 	_, err = client.Repositories.CreateOrUpdateCustomProperties(ctx, owner, repoName, customProperties)

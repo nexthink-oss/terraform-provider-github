@@ -78,6 +78,8 @@ func resourceGithubRepositoryCustomPropertyCreate(d *schema.ResourceData, meta a
 		return fmt.Errorf("custom property type is not valid: %v", propertyType)
 	}
 
+	meta.(*Owner).cpCache.disable()
+
 	_, err := client.Repositories.CreateOrUpdateCustomProperties(ctx, owner, repoName, []*github.CustomPropertyValue{&customProperty})
 	if err != nil {
 		return err
@@ -125,6 +127,8 @@ func resourceGithubRepositoryCustomPropertyDelete(d *schema.ResourceData, meta a
 		PropertyName: propertyName,
 		Value:        nil,
 	}
+
+	meta.(*Owner).cpCache.disable()
 
 	_, err = client.Repositories.CreateOrUpdateCustomProperties(ctx, owner, repoName, []*github.CustomPropertyValue{&customProperty})
 	if err != nil {
