@@ -25,7 +25,9 @@ const (
 	customPropertiesLoadAttempts = 3
 	// customPropertiesLoadTimeout bounds the whole load, which does not follow the context of the reader that triggers it.
 	// The HTTP client has no timeout of its own, so this is what stops a hung connection from blocking every reader.
-	// A wait for a rate limit longer than this ends the load, and the readers go to the repository endpoint.
+	// With the modern rate limiter a wait for a rate limit longer than this ends the load, and the readers go to the
+	// repository endpoint. The legacy transport sleeps without looking at the context, so there the bound only covers
+	// hung connections and such a wait can outlast it.
 	customPropertiesLoadTimeout = 10 * time.Minute
 )
 

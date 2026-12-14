@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -470,4 +471,48 @@ type mockResponse struct {
 	StatusCode      int
 	ResponseHeaders map[string]string
 	ResponseBody    string
+}
+
+// A response whose body is cut short must release the serial lock, or every later request of the provider waits
+// for it forever.
+func TestLegacyRateLimitTransportReleasesTheLockWhenTheBodyIsCutShort(t *testing.T) {
+	var calls atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("Content-Length", "100000")
+			_, _ = w.Write([]byte("[{"))
+			return
+		}
+		_, _ = w.Write([]byte(`{"id": 1234}`))
+	}))
+	defer ts.Close()
+
+	httpClient := LegacyRateLimitedHTTPClient(&http.Client{Transport: http.DefaultTransport}, 0, 0, 0, false, nil, 0)
+
+	get := func() error {
+		req, err := http.NewRequest(http.MethodGet, ts.URL, nil)
+		if err != nil {
+			return err
+		}
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			return err
+		}
+		return resp.Body.Close()
+	}
+
+	if err := get(); err == nil {
+		t.Fatal("the first request returned no error, want the cut body to fail it")
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- get() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("the second request failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the second request is blocked: the transport lock was not released after the cut body")
+	}
 }
