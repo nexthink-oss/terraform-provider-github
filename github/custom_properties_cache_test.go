@@ -1,6 +1,7 @@
 package github
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -10,8 +11,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/gofri/go-github-ratelimit/v2/github_ratelimit/github_primary_ratelimit"
 	"github.com/google/go-github/v81/github"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
 
 // cpServer stands in for GitHub: an organization listing of `repos` repositories paged by `perPage`, and the
@@ -20,11 +24,17 @@ import (
 type cpServer struct {
 	*httptest.Server
 	bulk, single atomic.Int64
+	writes       atomic.Int64
 	failBulk     atomic.Bool
-	failPage     atomic.Int64 // listing page that fails, 0 for none
+	failPage     atomic.Int64
+	bulkStatus   atomic.Int64
+	failFirst    atomic.Int64
+	cutFirst     atomic.Int64
+	failOnce     atomic.Int64
+	failedOnce   atomic.Bool
 	repos        int
 	perPage      int
-	missing      map[string]bool // repositories left out of the listing
+	missing      map[string]bool
 }
 
 func newCPServer(t *testing.T, repos, perPage int) *cpServer {
@@ -32,7 +42,20 @@ func newCPServer(t *testing.T, repos, perPage int) *cpServer {
 	s := &cpServer{repos: repos, perPage: perPage, missing: map[string]bool{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/orgs/org/properties/values", func(w http.ResponseWriter, r *http.Request) {
-		s.bulk.Add(1)
+		n := s.bulk.Add(1)
+		if status := int(s.bulkStatus.Load()); status != 0 {
+			http.Error(w, `{"message":"refused"}`, status)
+			return
+		}
+		if n <= s.failFirst.Load() {
+			http.Error(w, `{"message":"boom"}`, http.StatusInternalServerError)
+			return
+		}
+		if n <= s.cutFirst.Load() {
+			w.Header().Set("Content-Length", "100000")
+			_, _ = w.Write([]byte("[{"))
+			return
+		}
 		if s.failBulk.Load() {
 			http.Error(w, `{"message":"boom"}`, http.StatusInternalServerError)
 			return
@@ -40,6 +63,10 @@ func newCPServer(t *testing.T, repos, perPage int) *cpServer {
 		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 		if page == 0 {
 			page = 1
+		}
+		if int64(page) == s.failOnce.Load() && s.failedOnce.CompareAndSwap(false, true) {
+			http.Error(w, `{"message":"boom"}`, http.StatusInternalServerError)
+			return
 		}
 		if int64(page) == s.failPage.Load() {
 			http.Error(w, `{"message":"boom"}`, http.StatusInternalServerError)
@@ -52,7 +79,7 @@ func newCPServer(t *testing.T, repos, perPage int) *cpServer {
 				continue
 			}
 			items = append(items, fmt.Sprintf(
-				`{"repository_id":%d,"repository_name":%q,"repository_full_name":"org/%s","properties":[{"property_name":"team","value":%q},{"property_name":"other","value":null}]}`,
+				`{"repository_id":%d,"repository_name":%q,"repository_full_name":"org/%s","properties":[{"property_name":"team","value":%q},{"property_name":"tags","value":["a","b"]},{"property_name":"other","value":null}]}`,
 				i, name, name, "team-"+name))
 		}
 		if page*s.perPage < s.repos {
@@ -61,10 +88,18 @@ func newCPServer(t *testing.T, repos, perPage int) *cpServer {
 		}
 		fmt.Fprintf(w, "[%s]", strings.Join(items, ","))
 	})
+	mux.HandleFunc("/orgs/org/properties/schema", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `[{"property_name":"team","value_type":"string"}]`)
+	})
 	mux.HandleFunc("/repos/org/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			s.writes.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		s.single.Add(1)
 		name := strings.Split(r.URL.Path, "/")[3]
-		fmt.Fprintf(w, `[{"property_name":"team","value":%q}]`, "single-"+name)
+		fmt.Fprintf(w, `[{"property_name":"team","value":%q},{"property_name":"tags","value":["single"]}]`, "single-"+name)
 	})
 	s.Server = httptest.NewServer(mux)
 	t.Cleanup(s.Close)
@@ -79,24 +114,33 @@ func (s *cpServer) owner(t *testing.T) *Owner {
 	return &Owner{name: "org", IsOrganization: true, v3client: client, cpCache: &customPropertiesCache{}}
 }
 
-// readTeam refreshes org:<repo> with a state that manages `team` and returns the value read ("" when the resource
-// would be removed from the state).
-func readTeam(t *testing.T, owner *Owner, repo string, useSnapshot bool) string {
-	t.Helper()
+// readTeamErr refreshes org:<repo> with a state that manages `team` and returns the value read ("" when the resource
+// would be removed from the state). It never touches t, so goroutines other than the test's can call it.
+func readTeamErr(owner *Owner, repo string, useSnapshot bool) (string, error) {
 	d := resourceGithubRepositoryCustomProperties().TestResourceData()
 	d.SetId("org:" + repo)
 	if err := d.Set("property", []any{map[string]any{"name": "team", "value": []any{"state"}}}); err != nil {
-		t.Fatal(err)
+		return "", err
 	}
 	if err := readGithubRepositoryCustomProperties(d, owner, useSnapshot); err != nil {
-		t.Fatalf("read %s: %v", repo, err)
+		return "", fmt.Errorf("read %s: %w", repo, err)
 	}
 	if d.Id() == "" {
-		return ""
+		return "", nil
 	}
 	props := d.Get("property").(interface{ List() []any }).List()
 	values := props[0].(map[string]any)["value"].(interface{ List() []any }).List()
-	return values[0].(string)
+	return values[0].(string), nil
+}
+
+// readTeam is readTeamErr for the goroutine of the test: a failure ends it.
+func readTeam(t *testing.T, owner *Owner, repo string, useSnapshot bool) string {
+	t.Helper()
+	got, err := readTeamErr(owner, repo, useSnapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
 }
 
 func TestCustomPropertiesSnapshotServesConcurrentReadsWithOneLoad(t *testing.T) {
@@ -105,14 +149,18 @@ func TestCustomPropertiesSnapshotServesConcurrentReadsWithOneLoad(t *testing.T) 
 
 	var wg sync.WaitGroup
 	results := make([]string, 250)
-	sem := make(chan struct{}, 10) // Terraform's default parallelism
+	sem := make(chan struct{}, 10)
 	for i := range results {
 		wg.Add(1)
 		sem <- struct{}{}
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			results[i] = readTeam(t, owner, fmt.Sprintf("Repo-%d", i), true)
+			got, err := readTeamErr(owner, fmt.Sprintf("Repo-%d", i), true)
+			if err != nil {
+				t.Error(err)
+			}
+			results[i] = got
 		}()
 	}
 	wg.Wait()
@@ -134,8 +182,6 @@ func TestCustomPropertiesSnapshotDropsUnsetProperties(t *testing.T) {
 	s := newCPServer(t, 1, 100)
 	owner := s.owner(t)
 
-	// A managed property that is null in the listing must behave like one the per-repository endpoint omits: the
-	// resource disappears from the state instead of failing to parse a nil value.
 	d := resourceGithubRepositoryCustomProperties().TestResourceData()
 	d.SetId("org:Repo-0")
 	if err := d.Set("property", []any{map[string]any{"name": "other", "value": []any{"x"}}}); err != nil {
@@ -180,6 +226,7 @@ func TestCustomPropertiesSnapshotIsCaseInsensitive(t *testing.T) {
 }
 
 func TestCustomPropertiesSnapshotLoadFailureFallsBackAndIsNotRetried(t *testing.T) {
+	noSleep(t)
 	s := newCPServer(t, 5, 100)
 	s.failBulk.Store(true)
 	owner := s.owner(t)
@@ -190,8 +237,8 @@ func TestCustomPropertiesSnapshotLoadFailureFallsBackAndIsNotRetried(t *testing.
 			t.Errorf("read %q, want %q", got, want)
 		}
 	}
-	if s.bulk.Load() != 1 {
-		t.Errorf("bulk requests = %d, want the failed load tried once", s.bulk.Load())
+	if got := s.bulk.Load(); got != customPropertiesLoadAttempts {
+		t.Errorf("bulk requests = %d, want %d attempts at the failing page and no later load", got, customPropertiesLoadAttempts)
 	}
 	if s.single.Load() != 5 {
 		t.Errorf("per-repository requests = %d, want 5", s.single.Load())
@@ -199,11 +246,11 @@ func TestCustomPropertiesSnapshotLoadFailureFallsBackAndIsNotRetried(t *testing.
 }
 
 func TestCustomPropertiesSnapshotDiscardsAPartialLoad(t *testing.T) {
+	noSleep(t)
 	s := newCPServer(t, 250, 100)
 	s.failPage.Store(2)
 	owner := s.owner(t)
 
-	// Repo-0 is on the first page, which loaded fine: it still must not be served from a partial snapshot.
 	if got := readTeam(t, owner, "Repo-0", true); got != "single-Repo-0" {
 		t.Errorf("read %q: a partial snapshot must not be served", got)
 	}
@@ -244,6 +291,9 @@ func TestCustomPropertiesSnapshotOnlyForTheProviderOrganization(t *testing.T) {
 	if err := readGithubRepositoryCustomProperties(d, other, true); err != nil {
 		t.Fatal(err)
 	}
+	if got := d.Get("property").(interface{ List() []any }).List()[0].(map[string]any)["value"].(interface{ List() []any }).List()[0]; got != "single-Repo-0" {
+		t.Errorf("other organization read %q, want the per-repository answer", got)
+	}
 
 	user := s.owner(t)
 	user.IsOrganization = false
@@ -259,5 +309,253 @@ func TestCustomPropertiesSnapshotOnlyForTheProviderOrganization(t *testing.T) {
 
 	if s.bulk.Load() != 0 {
 		t.Errorf("bulk requests = %d, want 0", s.bulk.Load())
+	}
+}
+
+// noSleep makes the retries of the load immediate for the duration of a test.
+func noSleep(t *testing.T) {
+	t.Helper()
+	old := customPropertiesRetryDelay
+	customPropertiesRetryDelay = func(int) time.Duration { return 0 }
+	t.Cleanup(func() { customPropertiesRetryDelay = old })
+}
+
+func TestCustomPropertiesSnapshotRetriesATransientPageError(t *testing.T) {
+	noSleep(t)
+	s := newCPServer(t, 250, 100)
+	s.failFirst.Store(2)
+	owner := s.owner(t)
+
+	for _, i := range []int{0, 120, 249} {
+		repo := fmt.Sprintf("Repo-%d", i)
+		if got, want := readTeam(t, owner, repo, true), "team-"+repo; got != want {
+			t.Errorf("read %q, want %q", got, want)
+		}
+	}
+	if got := s.bulk.Load(); got != 5 {
+		t.Errorf("bulk requests = %d, want 5 (2 failed attempts + 3 pages)", got)
+	}
+	if s.single.Load() != 0 {
+		t.Errorf("per-repository requests = %d, want 0", s.single.Load())
+	}
+}
+
+func TestCustomPropertiesSnapshotDoesNotRetryRefusals(t *testing.T) {
+	noSleep(t)
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			s := newCPServer(t, 3, 100)
+			s.bulkStatus.Store(int64(status))
+			owner := s.owner(t)
+
+			for i := 0; i < 3; i++ {
+				repo := fmt.Sprintf("Repo-%d", i)
+				if got, want := readTeam(t, owner, repo, true), "single-"+repo; got != want {
+					t.Errorf("read %q, want the per-repository answer %q", got, want)
+				}
+			}
+			if s.bulk.Load() != 1 {
+				t.Errorf("bulk requests = %d, want 1: a refusal is not transient", s.bulk.Load())
+			}
+			if s.single.Load() != 3 {
+				t.Errorf("per-repository requests = %d, want 3", s.single.Load())
+			}
+		})
+	}
+}
+
+// The load takes no context from its caller (see customPropertiesCache), so a reader being cancelled cannot reach
+// it. What can still happen is that the load itself is cut off, and it must then give nothing rather than a part.
+func TestCustomPropertiesCancelledLoadIsNeverPartial(t *testing.T) {
+	s := newCPServer(t, 250, 100)
+	owner := s.owner(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got := loadCustomPropertiesSnapshot(ctx, owner.v3client, "org"); got != nil {
+		t.Errorf("a cancelled load returned %d repositories, want nil", len(got))
+	}
+}
+
+func TestCustomPropertiesSnapshotServesMultiSelectValues(t *testing.T) {
+	s := newCPServer(t, 1, 100)
+	owner := s.owner(t)
+
+	d := resourceGithubRepositoryCustomProperties().TestResourceData()
+	d.SetId("org:Repo-0")
+	if err := d.Set("property", []any{map[string]any{"name": "tags", "value": []any{"x"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := readGithubRepositoryCustomProperties(d, owner, true); err != nil {
+		t.Fatal(err)
+	}
+	values := d.Get("property").(interface{ List() []any }).List()[0].(map[string]any)["value"].(interface{ List() []any }).List()
+	if len(values) != 2 || values[0] == values[1] {
+		t.Errorf("multi_select value = %v, want the two values of the snapshot", values)
+	}
+	if s.single.Load() != 0 {
+		t.Errorf("per-repository requests = %d, want 0", s.single.Load())
+	}
+}
+
+// TestCustomPropertiesWritesDisableTheSnapshot runs every write path of the provider against a loaded snapshot. The
+// wiring is what is under test: deleting the disable() call of any of them must fail here.
+func TestCustomPropertiesWritesDisableTheSnapshot(t *testing.T) {
+	plural := func() *schema.ResourceData {
+		d := resourceGithubRepositoryCustomProperties().TestResourceData()
+		d.SetId("org:Repo-0")
+		_ = d.Set("repository_name", "Repo-0")
+		_ = d.Set("property", []any{map[string]any{"name": "team", "value": []any{"x"}}})
+		return d
+	}
+	singular := func() *schema.ResourceData {
+		d := resourceGithubRepositoryCustomProperty().TestResourceData()
+		d.SetId("org:Repo-0:team")
+		_ = d.Set("repository", "Repo-0")
+		_ = d.Set("property_name", "team")
+		_ = d.Set("property_type", "string")
+		_ = d.Set("property_value", []any{"x"})
+		return d
+	}
+	writes := map[string]func(owner *Owner) error{
+		"repository_custom_properties create/update": func(o *Owner) error {
+			return resourceGithubRepositoryCustomPropertiesCreateOrUpdate(plural(), o)
+		},
+		"repository_custom_properties delete": func(o *Owner) error {
+			return resourceGithubRepositoryCustomPropertiesDelete(plural(), o)
+		},
+		"repository_custom_property create": func(o *Owner) error {
+			return resourceGithubRepositoryCustomPropertyCreate(singular(), o)
+		},
+		"repository_custom_property delete": func(o *Owner) error {
+			return resourceGithubRepositoryCustomPropertyDelete(singular(), o)
+		},
+	}
+
+	for name, write := range writes {
+		t.Run(name, func(t *testing.T) {
+			s := newCPServer(t, 2, 100)
+			owner := s.owner(t)
+			if got := readTeam(t, owner, "Repo-1", true); got != "team-Repo-1" {
+				t.Fatalf("before the write read %q, want the snapshot", got)
+			}
+
+			if err := write(owner); err != nil {
+				t.Fatal(err)
+			}
+			if s.writes.Load() != 1 {
+				t.Fatalf("writes = %d, want 1", s.writes.Load())
+			}
+
+			if got := readTeam(t, owner, "Repo-1", true); got != "single-Repo-1" {
+				t.Errorf("after the write read %q, want the per-repository answer", got)
+			}
+		})
+	}
+}
+
+// TestCustomPropertiesDisableWhileReading is for -race: writes land while other workers are reading.
+func TestCustomPropertiesDisableWhileReading(t *testing.T) {
+	s := newCPServer(t, 100, 100)
+	owner := s.owner(t)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 100; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			repo := fmt.Sprintf("Repo-%d", i)
+			got, err := readTeamErr(owner, repo, true)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if got != "team-"+repo && got != "single-"+repo {
+				t.Errorf("read %q for %s, want the snapshot or the per-repository answer", got, repo)
+			}
+		}()
+		if i == 50 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				owner.cpCache.disable()
+			}()
+		}
+	}
+	wg.Wait()
+
+	if got := readTeam(t, owner, "Repo-7", true); got != "single-Repo-7" {
+		t.Errorf("read %q after the disable, want the per-repository answer", got)
+	}
+}
+
+func TestCustomPropertiesSnapshotRetriesATransientErrorOnALaterPage(t *testing.T) {
+	noSleep(t)
+	s := newCPServer(t, 250, 100)
+	s.failOnce.Store(2)
+	owner := s.owner(t)
+
+	if got := readTeam(t, owner, "Repo-249", true); got != "team-Repo-249" {
+		t.Errorf("read %q, want the snapshot", got)
+	}
+	if s.bulk.Load() != 4 || s.single.Load() != 0 {
+		t.Errorf("bulk=%d single=%d, want 4 and 0", s.bulk.Load(), s.single.Load())
+	}
+}
+
+func TestCustomPropertiesSnapshotRetriesABodyCutShort(t *testing.T) {
+	noSleep(t)
+	s := newCPServer(t, 3, 100)
+	s.cutFirst.Store(1)
+	owner := s.owner(t)
+
+	if got := readTeam(t, owner, "Repo-2", true); got != "team-Repo-2" {
+		t.Errorf("read %q, want the snapshot", got)
+	}
+	if s.bulk.Load() != 2 || s.single.Load() != 0 {
+		t.Errorf("bulk=%d single=%d, want 2 and 0", s.bulk.Load(), s.single.Load())
+	}
+}
+
+func TestCustomPropertiesSnapshotRetriesTooManyRequests(t *testing.T) {
+	noSleep(t)
+	s := newCPServer(t, 3, 100)
+	s.bulkStatus.Store(http.StatusTooManyRequests)
+	owner := s.owner(t)
+
+	if got := readTeam(t, owner, "Repo-0", true); got != "single-Repo-0" {
+		t.Errorf("read %q, want the per-repository answer", got)
+	}
+	if got := s.bulk.Load(); got != customPropertiesLoadAttempts {
+		t.Errorf("bulk requests = %d, want %d attempts", got, customPropertiesLoadAttempts)
+	}
+}
+
+// roundTripFunc lets a test stand in for the rate limit middleware of the provider.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestCustomPropertiesSnapshotDoesNotRetryAnExhaustedPrimaryRateLimit(t *testing.T) {
+	noSleep(t)
+	s := newCPServer(t, 3, 100)
+	owner := s.owner(t)
+
+	var attempts atomic.Int64
+	client := github.NewClient(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.HasPrefix(r.URL.Path, "/orgs/") {
+			attempts.Add(1)
+			return nil, &github_primary_ratelimit.RateLimitReachedError{Request: r}
+		}
+		return http.DefaultTransport.RoundTrip(r)
+	})})
+	client.BaseURL = owner.v3client.BaseURL
+	owner.v3client = client
+
+	if got := readTeam(t, owner, "Repo-0", true); got != "single-Repo-0" {
+		t.Errorf("read %q, want the per-repository answer", got)
+	}
+	if attempts.Load() != 1 {
+		t.Errorf("listing requests = %d, want 1: waiting does not lift a primary rate limit", attempts.Load())
 	}
 }

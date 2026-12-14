@@ -125,7 +125,6 @@ func resourceGithubRepositoryCustomPropertiesCreateOrUpdate(d *schema.ResourceDa
 		customProperties = append(customProperties, customProperty)
 	}
 
-	// The refresh snapshot no longer reflects GitHub once this process writes.
 	meta.(*Owner).cpCache.disable()
 
 	// Update all properties for this repository in a single API call
@@ -136,7 +135,6 @@ func resourceGithubRepositoryCustomPropertiesCreateOrUpdate(d *schema.ResourceDa
 
 	d.SetId(buildCustomPropertiesID(owner, repoName))
 
-	// Read back from the repository itself, never from the refresh snapshot.
 	return readGithubRepositoryCustomProperties(d, meta, false)
 }
 
@@ -169,8 +167,8 @@ func readGithubRepositoryCustomProperties(d *schema.ResourceData, meta any, useS
 	// Read actual properties from GitHub
 	var allCustomProperties []*github.CustomPropertyValue
 	fromSnapshot := false
-	if useSnapshot && meta.(*Owner).IsOrganization && strings.EqualFold(owner, meta.(*Owner).name) {
-		allCustomProperties, fromSnapshot = meta.(*Owner).cpCache.lookup(ctx, client, owner, repoName)
+	if useSnapshot {
+		allCustomProperties, fromSnapshot = meta.(*Owner).customPropertiesFromSnapshot(client, owner, repoName)
 	}
 	if !fromSnapshot {
 		allCustomProperties, _, err = client.Repositories.GetAllCustomPropertyValues(ctx, owner, repoName)

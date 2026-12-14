@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"log"
 	"net/http"
 	"net/url"
 	"path"
@@ -157,6 +158,8 @@ func (c *Config) ConfigureOwner(owner *Owner) (*Owner, error) {
 				owner.id = remoteOrg.GetID()
 				owner.IsOrganization = true
 			}
+		} else {
+			log.Printf("[DEBUG] Could not read %q as an organization, so bulk reads of its custom properties are off: %s", owner.name, err)
 		}
 	}
 
