@@ -559,3 +559,59 @@ func TestCustomPropertiesSnapshotDoesNotRetryAnExhaustedPrimaryRateLimit(t *test
 		t.Errorf("listing requests = %d, want 1: waiting does not lift a primary rate limit", attempts.Load())
 	}
 }
+
+// With the legacy transport a Retry-After of the bulk endpoint must not keep the load, and with it every reader,
+// waiting past the deadline of the load: the load gives up and the readers go to the per-repository endpoint.
+func TestLoadCustomPropertiesSnapshotLegacyTransportHonoursTheDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		parallel bool
+		retries  int
+	}{{"parallel", true, 0}, {"parallel with retries", true, 3}, {"serial with retries", false, 3}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var bulk, single atomic.Int64
+			mux := http.NewServeMux()
+			mux.HandleFunc("/api/v3/orgs/org/properties/values", func(w http.ResponseWriter, r *http.Request) {
+				bulk.Add(1)
+				w.Header().Set("Retry-After", "60")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"message":"limited","documentation_url":"https://docs.github.com/rest/overview/rate-limits-for-the-rest-api#about-secondary-rate-limits"}`))
+			})
+			mux.HandleFunc("/api/v3/repos/org/r/properties/values", func(w http.ResponseWriter, r *http.Request) {
+				single.Add(1)
+				_, _ = w.Write([]byte(`[{"property_name":"team","value":"r"}]`))
+			})
+			ts := httptest.NewServer(mux)
+			defer ts.Close()
+
+			httpClient := LegacyRateLimitedHTTPClient(&http.Client{Transport: &http.Transport{}}, 0, 0, time.Second, tc.parallel, map[int]bool{500: true}, tc.retries)
+			cfg := Config{BaseURL: ts.URL + "/"}
+			client, err := cfg.NewRESTClient(httpClient)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+			loaded := make(chan map[string][]*github.CustomPropertyValue, 1)
+			go func() { loaded <- loadCustomPropertiesSnapshot(ctx, client, "org") }()
+			select {
+			case snapshot := <-loaded:
+				if snapshot != nil {
+					t.Fatalf("got a snapshot of %d repositories, want none", len(snapshot))
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the load is still waiting for the rate limit long after its deadline")
+			}
+			if got := bulk.Load(); got != 1 {
+				t.Errorf("the bulk endpoint was requested %d times, want 1", got)
+			}
+
+			// The fallback of the readers is not held back by the cancelled load.
+			props, _, err := client.Repositories.GetAllCustomPropertyValues(context.Background(), "org", "r")
+			if err != nil || len(props) != 1 || single.Load() != 1 {
+				t.Errorf("per-repository read: props=%v err=%v requests=%d", props, err, single.Load())
+			}
+		})
+	}
+}

@@ -2,12 +2,14 @@ package github
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -514,5 +516,242 @@ func TestLegacyRateLimitTransportReleasesTheLockWhenTheBodyIsCutShort(t *testing
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the second request is blocked: the transport lock was not released after the cut body")
+	}
+}
+
+func TestSleepCtx(t *testing.T) {
+	t.Run("a context that is already done wins over a wait of zero", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		for i := 0; i < 100; i++ {
+			if err := sleepCtx(ctx, 0); err != context.Canceled {
+				t.Fatalf("got %v, want %v", err, context.Canceled)
+			}
+		}
+	})
+
+	t.Run("no wait is not an error", func(t *testing.T) {
+		if err := sleepCtx(context.Background(), -time.Second); err != nil {
+			t.Fatalf("got %v, want nil", err)
+		}
+	})
+
+	t.Run("a cancellation ends the wait", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		if err := sleepCtx(ctx, time.Minute); err != context.DeadlineExceeded {
+			t.Fatalf("got %v, want %v", err, context.DeadlineExceeded)
+		}
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
+			t.Fatalf("the wait lasted %s", elapsed)
+		}
+	})
+}
+
+// Every wait of the legacy transport must end with the context of the request: a Retry-After or a reset time of
+// the rate limit can be far longer than the deadline of the caller. The serial lock must be free afterwards.
+func TestLegacyRateLimitTransportWaitsFollowTheRequestContext(t *testing.T) {
+	abuse := func(w http.ResponseWriter) {
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"message":"limited","documentation_url":"https://docs.github.com/rest/overview/rate-limits-for-the-rest-api#about-secondary-rate-limits"}`))
+	}
+	primary := func(w http.ResponseWriter) {
+		w.Header().Set("X-RateLimit-Limit", "5000")
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.Header().Set("X-RateLimit-Reset", fmt.Sprint(time.Now().Add(time.Hour).Unix()))
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"message":"API rate limit exceeded"}`))
+	}
+
+	for _, limit := range []struct {
+		name  string
+		write func(http.ResponseWriter)
+	}{{"secondary rate limit", abuse}, {"primary rate limit", primary}} {
+		for _, mode := range []struct {
+			name     string
+			parallel bool
+			retries  int
+		}{{"parallel", true, 0}, {"parallel with retries", true, 3}, {"serial", false, 0}, {"serial with retries", false, 3}} {
+			t.Run(limit.name+"/"+mode.name, func(t *testing.T) {
+				var limited atomic.Int32
+				mux := http.NewServeMux()
+				mux.HandleFunc("/limited", func(w http.ResponseWriter, r *http.Request) {
+					limited.Add(1)
+					limit.write(w)
+				})
+				mux.HandleFunc("/ok", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(`{}`)) })
+				ts := httptest.NewServer(mux)
+				defer ts.Close()
+
+				httpClient := LegacyRateLimitedHTTPClient(&http.Client{Transport: &http.Transport{}}, 0, 0, time.Second, mode.parallel, map[int]bool{500: true}, mode.retries)
+
+				ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+				defer cancel()
+				req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/limited", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				done := make(chan error, 1)
+				go func() {
+					resp, err := httpClient.Do(req)
+					if resp != nil {
+						_ = resp.Body.Close()
+					}
+					done <- err
+				}()
+				select {
+				case err := <-done:
+					if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf("got %v, want an error wrapping %v", err, context.DeadlineExceeded)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("the request is still waiting for the rate limit long after its deadline")
+				}
+				if got := limited.Load(); got != 1 {
+					t.Errorf("the limited endpoint was requested %d times, want 1", got)
+				}
+
+				// The lock of the serial mode must have been released, and the transport must still work.
+				next := make(chan error, 1)
+				go func() {
+					resp, err := httpClient.Get(ts.URL + "/ok")
+					if err == nil {
+						err = resp.Body.Close()
+					}
+					next <- err
+				}()
+				select {
+				case err := <-next:
+					if err != nil {
+						t.Errorf("the request after the cancelled one failed: %v", err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("the request after the cancelled one is blocked: the transport lock was not released")
+				}
+			})
+		}
+	}
+}
+
+// The delay between two operations is a wait like any other.
+func TestLegacyRateLimitTransportDelayBetweenRequestsFollowsTheRequestContext(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(`{}`)) }))
+	defer ts.Close()
+
+	for _, parallel := range []bool{true, false} {
+		t.Run(fmt.Sprintf("parallel=%t", parallel), func(t *testing.T) {
+			httpClient := LegacyRateLimitedHTTPClient(&http.Client{Transport: &http.Transport{}}, 0, time.Minute, 0, parallel, nil, 0)
+			resp, err := httpClient.Get(ts.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				resp, err := httpClient.Do(req)
+				if resp != nil {
+					_ = resp.Body.Close()
+				}
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("got %v, want an error wrapping %v", err, context.DeadlineExceeded)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the request is still waiting for the delay between operations long after its deadline")
+			}
+
+			// A request that is not cancelled still gets through the lock after the cancelled one.
+			ctx, cancel = context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+			req, _ = http.NewRequestWithContext(ctx, http.MethodGet, ts.URL, nil)
+			next := make(chan struct{})
+			go func() {
+				defer close(next)
+				resp, err := httpClient.Do(req)
+				if resp != nil {
+					_ = resp.Body.Close()
+				}
+				_ = err
+			}()
+			select {
+			case <-next:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the request after the cancelled one is blocked: the transport lock was not released")
+			}
+		})
+	}
+}
+
+type closeTrackingBody struct {
+	io.Reader
+	closed atomic.Bool
+}
+
+func (b *closeTrackingBody) Close() error {
+	b.closed.Store(true)
+	return nil
+}
+
+type stubRoundTripper struct {
+	calls atomic.Int32
+	body  *closeTrackingBody
+}
+
+func (s *stubRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	s.calls.Add(1)
+	return &http.Response{StatusCode: http.StatusInternalServerError, Body: s.body}, nil
+}
+
+// The backoff of the retry transport ends with the context of the request, and it hands back an error alone, never
+// a response together with it, after closing the body of the response it drops.
+func TestRetryTransportBackoffFollowsTheRequestContext(t *testing.T) {
+	stub := &stubRoundTripper{body: &closeTrackingBody{Reader: strings.NewReader("{}")}}
+	rt := NewRetryTransport(stub, WithMaxRetries(3), WithRetryDelay(time.Minute), WithRetryableErrors(map[int]bool{500: true}))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://example.invalid/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type result struct {
+		resp *http.Response
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		resp, err := rt.RoundTrip(req)
+		done <- result{resp, err}
+	}()
+	select {
+	case got := <-done:
+		if got.resp != nil {
+			t.Errorf("got a response together with the error: %v", got.resp.Status)
+		}
+		if !errors.Is(got.err, context.DeadlineExceeded) {
+			t.Errorf("got %v, want %v", got.err, context.DeadlineExceeded)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the retry backoff is still waiting long after the deadline of the request")
+	}
+	if got := stub.calls.Load(); got != 1 {
+		t.Errorf("the transport was called %d times, want 1", got)
+	}
+	if !stub.body.closed.Load() {
+		t.Error("the body of the dropped response was not closed")
 	}
 }
