@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -117,12 +118,17 @@ func (s *cpServer) owner(t *testing.T) *Owner {
 // readTeamErr refreshes org:<repo> with a state that manages `team` and returns the value read ("" when the resource
 // would be removed from the state). It never touches t, so goroutines other than the test's can call it.
 func readTeamErr(owner *Owner, repo string, useSnapshot bool) (string, error) {
+	return readTeamCtx(context.Background(), owner, repo, useSnapshot)
+}
+
+// readTeamCtx is readTeamErr with the context of the read.
+func readTeamCtx(ctx context.Context, owner *Owner, repo string, useSnapshot bool) (string, error) {
 	d := resourceGithubRepositoryCustomProperties().TestResourceData()
 	d.SetId("org:" + repo)
 	if err := d.Set("property", []any{map[string]any{"name": "team", "value": []any{"state"}}}); err != nil {
 		return "", err
 	}
-	if err := readGithubRepositoryCustomProperties(d, owner, useSnapshot); err != nil {
+	if err := readGithubRepositoryCustomProperties(ctx, d, owner, useSnapshot); err != nil {
 		return "", fmt.Errorf("read %s: %w", repo, err)
 	}
 	if d.Id() == "" {
@@ -187,7 +193,7 @@ func TestCustomPropertiesSnapshotDropsUnsetProperties(t *testing.T) {
 	if err := d.Set("property", []any{map[string]any{"name": "other", "value": []any{"x"}}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := readGithubRepositoryCustomProperties(d, owner, true); err != nil {
+	if err := readGithubRepositoryCustomProperties(context.Background(), d, owner, true); err != nil {
 		t.Fatalf("a null value must not fail the read: %v", err)
 	}
 	if d.Id() != "" {
@@ -288,7 +294,7 @@ func TestCustomPropertiesSnapshotOnlyForTheProviderOrganization(t *testing.T) {
 	d := resourceGithubRepositoryCustomProperties().TestResourceData()
 	d.SetId("org:Repo-0")
 	_ = d.Set("property", []any{map[string]any{"name": "team", "value": []any{"x"}}})
-	if err := readGithubRepositoryCustomProperties(d, other, true); err != nil {
+	if err := readGithubRepositoryCustomProperties(context.Background(), d, other, true); err != nil {
 		t.Fatal(err)
 	}
 	if got := d.Get("property").(interface{ List() []any }).List()[0].(map[string]any)["value"].(interface{ List() []any }).List()[0]; got != "single-Repo-0" {
@@ -386,7 +392,7 @@ func TestCustomPropertiesSnapshotServesMultiSelectValues(t *testing.T) {
 	if err := d.Set("property", []any{map[string]any{"name": "tags", "value": []any{"x"}}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := readGithubRepositoryCustomProperties(d, owner, true); err != nil {
+	if err := readGithubRepositoryCustomProperties(context.Background(), d, owner, true); err != nil {
 		t.Fatal(err)
 	}
 	values := d.Get("property").(interface{ List() []any }).List()[0].(map[string]any)["value"].(interface{ List() []any }).List()
@@ -639,5 +645,100 @@ func TestLoadCustomPropertiesSnapshotLegacyTransportHonoursTheDeadline(t *testin
 				t.Fatal("the per-repository read after the cancelled load is blocked: the transport lock was not released")
 			}
 		})
+	}
+}
+
+// A reader whose context is done stops waiting for the load of the snapshot and goes on to its own request, which
+// fails with the error of its context; the load goes on and the other readers get the snapshot.
+func TestCustomPropertiesSnapshotReaderStopsWaitingWhenItsContextIsDone(t *testing.T) {
+	release := make(chan struct{})
+	hit := make(chan struct{}, 1)
+	var bulk, single atomic.Int64
+	mux := http.NewServeMux()
+	mux.HandleFunc("/orgs/org/properties/values", func(w http.ResponseWriter, r *http.Request) {
+		bulk.Add(1)
+		select {
+		case hit <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		fmt.Fprint(w, `[{"repository_id":1,"repository_name":"Repo-1","repository_full_name":"org/Repo-1","properties":[{"property_name":"team","value":"snapshot"}]}]`)
+	})
+	mux.HandleFunc("/repos/org/", func(w http.ResponseWriter, r *http.Request) {
+		single.Add(1)
+		fmt.Fprint(w, `[{"property_name":"team","value":"single"}]`)
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+
+	client := github.NewClient(nil)
+	base, _ := url.Parse(ts.URL + "/")
+	client.BaseURL = base
+	owner := &Owner{name: "org", IsOrganization: true, v3client: client, cpCache: &customPropertiesCache{}}
+
+	type result struct {
+		team string
+		err  error
+	}
+	read := func(ctx context.Context) <-chan result {
+		out := make(chan result, 1)
+		go func() {
+			team, err := readTeamCtx(ctx, owner, "Repo-1", true)
+			out <- result{team, err}
+		}()
+		return out
+	}
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	first := read(cancelled)
+	select {
+	case <-hit:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the load never reached the bulk endpoint")
+	}
+	patient := read(context.Background())
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+
+	select {
+	case got := <-first:
+		if !errors.Is(got.err, context.Canceled) {
+			t.Fatalf("the cancelled reader got team=%q err=%v, want an error wrapping %v", got.team, got.err, context.Canceled)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the cancelled reader is still waiting for the load")
+	}
+	select {
+	case got := <-patient:
+		t.Fatalf("the other reader did not wait for the load: team=%q err=%v", got.team, got.err)
+	default:
+	}
+
+	close(release)
+	select {
+	case got := <-patient:
+		if got.err != nil || got.team != "snapshot" {
+			t.Errorf("the other reader got team=%q err=%v, want the value of the snapshot", got.team, got.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the other reader never got the snapshot")
+	}
+	if got := bulk.Load(); got != 1 {
+		t.Errorf("bulk requests = %d, want the one shared load", got)
+	}
+	if got := single.Load(); got != 0 {
+		t.Errorf("per-repository requests = %d, want 0", got)
 	}
 }

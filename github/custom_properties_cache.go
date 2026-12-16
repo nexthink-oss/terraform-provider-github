@@ -41,10 +41,10 @@ var customPropertiesRetryDelay = func(retry int) time.Duration { return time.Dur
 // github_repository_custom_properties only.
 //
 // Rules that keep it equivalent to the per-repository read:
-//   - It is loaded lazily, once per provider process: the first reader loads it while the other readers wait on
-//     sync.Once, so concurrent refreshes cost one load and not one per worker.
+//   - It is loaded lazily, once per provider process: the first reader starts the load and every reader waits for it,
+//     so concurrent refreshes cost one load and not one per worker.
 //   - The load does not use the context of the reader that triggers it: that reader being cancelled must not leave
-//     every other reader without a snapshot.
+//     every other reader without a snapshot. Each reader stops waiting for the load with its own context.
 //   - Entries whose value is null are dropped. The organization endpoint lists every organization property for every
 //     repository (null when unset), while the repository endpoint lists only the properties that are set.
 //   - It is a snapshot: any custom property write made through this provider disables it for the rest of the
@@ -57,6 +57,7 @@ var customPropertiesRetryDelay = func(retry int) time.Duration { return time.Dur
 // The zero value is ready to use. A nil *customPropertiesCache means "no cache" (tests build Owner literals).
 type customPropertiesCache struct {
 	once     sync.Once
+	loaded   chan struct{} // closed when the load is over; created by once, written to byRepo before it is closed
 	byRepo   map[string][]*github.CustomPropertyValue
 	disabled atomic.Bool
 }
@@ -70,7 +71,7 @@ func (c *customPropertiesCache) disable() {
 
 // customPropertiesFromSnapshot returns the properties of a repository from the snapshot of the provider's
 // organization. ok is false when the caller must read the repository itself.
-func (o *Owner) customPropertiesFromSnapshot(client *github.Client, owner, repoName string) (props []*github.CustomPropertyValue, ok bool) {
+func (o *Owner) customPropertiesFromSnapshot(ctx context.Context, client *github.Client, owner, repoName string) (props []*github.CustomPropertyValue, ok bool) {
 	switch {
 	case o.cpCache == nil:
 		return nil, false
@@ -81,21 +82,35 @@ func (o *Owner) customPropertiesFromSnapshot(client *github.Client, owner, repoN
 		log.Printf("[DEBUG] Custom properties of %s/%s read from the repository: the owner is not the provider organization %q", owner, repoName, o.name)
 		return nil, false
 	}
-	return o.cpCache.lookup(client, owner, repoName)
+	return o.cpCache.lookup(ctx, client, owner, repoName)
 }
 
 // lookup returns the properties of a repository from the snapshot, loading it on first use. c must not be nil:
 // the caller (customPropertiesFromSnapshot) checks.
-func (c *customPropertiesCache) lookup(client *github.Client, org, repoName string) (props []*github.CustomPropertyValue, ok bool) {
+//
+// ctx only bounds the wait of this reader: when it is done before the load is, lookup returns ok=false and the
+// reader goes on to its own request, which fails at once with the error of ctx. The load itself is not affected and
+// keeps serving the other readers.
+func (c *customPropertiesCache) lookup(ctx context.Context, client *github.Client, org, repoName string) (props []*github.CustomPropertyValue, ok bool) {
 	if c.disabled.Load() {
 		log.Printf("[DEBUG] Custom properties of %s/%s read from the repository: the snapshot was disabled by a write", org, repoName)
 		return nil, false
 	}
 	c.once.Do(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), customPropertiesLoadTimeout)
-		defer cancel()
-		c.byRepo = loadCustomPropertiesSnapshot(ctx, client, org)
+		c.loaded = make(chan struct{})
+		go func() {
+			defer close(c.loaded)
+			loadCtx, cancel := context.WithTimeout(context.Background(), customPropertiesLoadTimeout)
+			defer cancel()
+			c.byRepo = loadCustomPropertiesSnapshot(loadCtx, client, org)
+		}()
 	})
+	select {
+	case <-c.loaded:
+	case <-ctx.Done():
+		log.Printf("[DEBUG] Custom properties of %s/%s read from the repository: the read was cancelled while waiting for the snapshot to load", org, repoName)
+		return nil, false
+	}
 	if c.byRepo == nil {
 		return nil, false
 	}

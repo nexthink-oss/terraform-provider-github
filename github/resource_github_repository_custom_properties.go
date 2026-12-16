@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/google/go-github/v81/github"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
 
@@ -14,7 +15,7 @@ func resourceGithubRepositoryCustomProperties() *schema.Resource {
 	return &schema.Resource{
 		Description: "Manages custom properties for a GitHub repository. This resource allows you to set multiple custom properties on a single repository.",
 		Create:      resourceGithubRepositoryCustomPropertiesCreateOrUpdate,
-		Read:        resourceGithubRepositoryCustomPropertiesRead,
+		ReadContext: resourceGithubRepositoryCustomPropertiesRead,
 		Update:      resourceGithubRepositoryCustomPropertiesCreateOrUpdate,
 		Delete:      resourceGithubRepositoryCustomPropertiesDelete,
 		Importer: &schema.ResourceImporter{
@@ -135,19 +136,20 @@ func resourceGithubRepositoryCustomPropertiesCreateOrUpdate(d *schema.ResourceDa
 
 	d.SetId(buildCustomPropertiesID(owner, repoName))
 
-	return readGithubRepositoryCustomProperties(d, meta, false)
+	return readGithubRepositoryCustomProperties(ctx, d, meta, false)
 }
 
-func resourceGithubRepositoryCustomPropertiesRead(d *schema.ResourceData, meta any) error {
-	return readGithubRepositoryCustomProperties(d, meta, true)
+// resourceGithubRepositoryCustomPropertiesRead takes the context of the operation, which Terraform cancels when the
+// run is stopped: a refresh waiting for the snapshot of the organization stops waiting then.
+func resourceGithubRepositoryCustomPropertiesRead(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
+	return diag.FromErr(readGithubRepositoryCustomProperties(ctx, d, meta, true))
 }
 
 // readGithubRepositoryCustomProperties refreshes the state of the resource. With useSnapshot it is served from the
 // organization-wide snapshot when that has the repository (see customPropertiesCache), otherwise from the
 // repository's own endpoint.
-func readGithubRepositoryCustomProperties(d *schema.ResourceData, meta any, useSnapshot bool) error {
+func readGithubRepositoryCustomProperties(ctx context.Context, d *schema.ResourceData, meta any, useSnapshot bool) error {
 	client := meta.(*Owner).v3client
-	ctx := context.Background()
 
 	owner, repoName, err := parseCustomPropertiesID(d.Id())
 	if err != nil {
@@ -168,7 +170,7 @@ func readGithubRepositoryCustomProperties(d *schema.ResourceData, meta any, useS
 	var allCustomProperties []*github.CustomPropertyValue
 	fromSnapshot := false
 	if useSnapshot {
-		allCustomProperties, fromSnapshot = meta.(*Owner).customPropertiesFromSnapshot(client, owner, repoName)
+		allCustomProperties, fromSnapshot = meta.(*Owner).customPropertiesFromSnapshot(ctx, client, owner, repoName)
 	}
 	if !fromSnapshot {
 		allCustomProperties, _, err = client.Repositories.GetAllCustomPropertyValues(ctx, owner, repoName)
