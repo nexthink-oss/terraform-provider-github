@@ -742,3 +742,93 @@ func TestCustomPropertiesSnapshotReaderStopsWaitingWhenItsContextIsDone(t *testi
 		t.Errorf("per-repository requests = %d, want 0", got)
 	}
 }
+
+// With the legacy serial transport the load of the snapshot holds the transport lock for as long as its request is
+// in flight, and that transport takes the lock before it looks at the context. A reader cancelled meanwhile must
+// return without sending its own request, or it would queue behind the load and stay blocked.
+func TestCustomPropertiesSnapshotCancelledReaderDoesNotQueueBehindTheLoadOnTheLegacySerialTransport(t *testing.T) {
+	release := make(chan struct{})
+	var once sync.Once
+	releaseLoad := func() { once.Do(func() { close(release) }) }
+	hit := make(chan struct{}, 1)
+	var bulk, single atomic.Int64
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v3/orgs/org/properties/values", func(w http.ResponseWriter, r *http.Request) {
+		bulk.Add(1)
+		select {
+		case hit <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		fmt.Fprint(w, `[{"repository_id":1,"repository_name":"Repo-1","repository_full_name":"org/Repo-1","properties":[{"property_name":"team","value":"snapshot"}]}]`)
+	})
+	mux.HandleFunc("/api/v3/repos/org/", func(w http.ResponseWriter, r *http.Request) {
+		single.Add(1)
+		fmt.Fprint(w, `[{"property_name":"team","value":"single"}]`)
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	defer releaseLoad()
+
+	httpClient := LegacyRateLimitedHTTPClient(&http.Client{Transport: &http.Transport{}}, 0, 0, 0, false, nil, 0)
+	cfg := Config{BaseURL: ts.URL + "/"}
+	client, err := cfg.NewRESTClient(httpClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := &Owner{name: "org", IsOrganization: true, v3client: client, cpCache: &customPropertiesCache{}}
+
+	type result struct {
+		team string
+		err  error
+	}
+	read := func(ctx context.Context) <-chan result {
+		out := make(chan result, 1)
+		go func() {
+			team, err := readTeamCtx(ctx, owner, "Repo-1", true)
+			out <- result{team, err}
+		}()
+		return out
+	}
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	first := read(cancelled)
+	select {
+	case <-hit:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the load never reached the bulk endpoint")
+	}
+	patient := read(context.Background())
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+
+	select {
+	case got := <-first:
+		if !errors.Is(got.err, context.Canceled) {
+			t.Fatalf("the cancelled reader got team=%q err=%v, want an error wrapping %v", got.team, got.err, context.Canceled)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the cancelled reader is still blocked behind the load, which holds the lock of the transport")
+	}
+	if got := single.Load(); got != 0 {
+		t.Errorf("per-repository requests = %d, want the cancelled reader to send none", got)
+	}
+
+	releaseLoad()
+	select {
+	case got := <-patient:
+		if got.err != nil || got.team != "snapshot" {
+			t.Errorf("the other reader got team=%q err=%v, want the value of the snapshot", got.team, got.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the other reader never got the snapshot")
+	}
+	if got := bulk.Load(); got != 1 {
+		t.Errorf("bulk requests = %d, want the one shared load", got)
+	}
+}

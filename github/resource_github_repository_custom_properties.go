@@ -173,6 +173,11 @@ func readGithubRepositoryCustomProperties(ctx context.Context, d *schema.Resourc
 		allCustomProperties, fromSnapshot = meta.(*Owner).customPropertiesFromSnapshot(ctx, client, owner, repoName)
 	}
 	if !fromSnapshot {
+		// A cancelled read must not go on to its own request: the legacy transport takes its serial lock before it
+		// looks at the context, and the load of the snapshot may still be holding that lock.
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("failed to read custom properties for repository %s: %w", repoName, err)
+		}
 		allCustomProperties, _, err = client.Repositories.GetAllCustomPropertyValues(ctx, owner, repoName)
 		if err != nil {
 			return fmt.Errorf("failed to read custom properties for repository %s: %w", repoName, err)
