@@ -716,53 +716,86 @@ func (b *closeTrackingBody) Close() error {
 	return nil
 }
 
+// stubRoundTripper answers every call with a 5xx and a new body that tracks its closing. onCall, when set, runs
+// before the answer with the number of the call (1 for the first).
 type stubRoundTripper struct {
-	calls atomic.Int32
-	body  *closeTrackingBody
+	calls  atomic.Int32
+	status int
+	onCall func(n int32)
+	bodies []*closeTrackingBody
 }
 
 func (s *stubRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
-	s.calls.Add(1)
-	return &http.Response{StatusCode: http.StatusInternalServerError, Body: s.body}, nil
+	n := s.calls.Add(1)
+	if s.onCall != nil {
+		s.onCall(n)
+	}
+	body := &closeTrackingBody{Reader: strings.NewReader("{}")}
+	s.bodies = append(s.bodies, body)
+	return &http.Response{StatusCode: s.status, Body: body}, nil
 }
 
 // The backoff of the retry transport ends with the context of the request, and it hands back an error alone, never
 // a response together with it, after closing the body of the response it drops.
 func TestRetryTransportBackoffFollowsTheRequestContext(t *testing.T) {
-	stub := &stubRoundTripper{body: &closeTrackingBody{Reader: strings.NewReader("{}")}}
+	stub := &stubRoundTripper{status: http.StatusInternalServerError}
 	rt := NewRetryTransport(stub, WithMaxRetries(3), WithRetryDelay(time.Minute), WithRetryableErrors(map[int]bool{500: true}))
 
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://example.invalid/", nil)
+	req, err := http.NewRequest(http.MethodGet, "http://example.invalid/", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	type result struct {
-		resp *http.Response
-		err  error
-	}
-	done := make(chan result, 1)
-	go func() {
-		resp, err := rt.RoundTrip(req)
-		done <- result{resp, err}
-	}()
-	select {
-	case got := <-done:
-		if got.resp != nil {
-			t.Errorf("got a response together with the error: %v", got.resp.Status)
+	err = runCancelledAfter(t, nil, func(ctx context.Context) error {
+		resp, err := rt.RoundTrip(req.WithContext(ctx))
+		if resp != nil {
+			t.Errorf("got a response together with the error: %v", resp.Status)
 		}
-		if !errors.Is(got.err, context.DeadlineExceeded) {
-			t.Errorf("got %v, want %v", got.err, context.DeadlineExceeded)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("the retry backoff is still waiting long after the deadline of the request")
+		return err
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("got %v, want %v", err, context.Canceled)
 	}
 	if got := stub.calls.Load(); got != 1 {
 		t.Errorf("the transport was called %d times, want 1", got)
 	}
-	if !stub.body.closed.Load() {
+	if !stub.bodies[0].closed.Load() {
 		t.Error("the body of the dropped response was not closed")
+	}
+}
+
+// After the last attempt there is nothing left to retry, so its answer is handed back at once: a context that is
+// done by then must not replace what GitHub answered with a context error.
+func TestRetryTransportLastAnswerIsNotLostToTheContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	stub := &stubRoundTripper{status: http.StatusServiceUnavailable}
+	// The context is done by the time the last attempt answers, which is when the old code started a last backoff.
+	stub.onCall = func(n int32) {
+		if n == 2 {
+			cancel()
+		}
+	}
+	rt := NewRetryTransport(stub, WithMaxRetries(1), WithRetryDelay(time.Millisecond), WithRetryableErrors(map[int]bool{503: true}))
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://example.invalid/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := rt.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("got the error %v, want the last response", err)
+	}
+	if resp == nil || resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("got %v, want the 503 of the last attempt", resp)
+	}
+	if got := stub.calls.Load(); got != 2 {
+		t.Errorf("the transport was called %d times, want 2", got)
+	}
+	if !stub.bodies[0].closed.Load() {
+		t.Error("the body of the retried response was not closed")
+	}
+	if stub.bodies[1].closed.Load() {
+		t.Error("the body of the response handed back was closed")
 	}
 }

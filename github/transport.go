@@ -278,12 +278,17 @@ func (t *RetryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			return resp, err
 		}
 
+		// The last attempt has nothing to wait for: hand back what GitHub answered, even if the context is done by now.
+		if retry == t.maxRetries {
+			break
+		}
+
+		// The response being retried is dropped, so its body must not leak a connection.
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		// Never return a response together with an error.
 		if ctxErr := sleepCtx(req.Context(), t.retryDelay); ctxErr != nil {
-			// Give up on the request: the response being retried is dropped, so its body must not leak a connection.
-			// Never return a response together with an error.
-			if resp != nil {
-				_ = resp.Body.Close()
-			}
 			return nil, ctxErr
 		}
 	}
