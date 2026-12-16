@@ -570,9 +570,14 @@ func TestLoadCustomPropertiesSnapshotLegacyTransportHonoursTheDeadline(t *testin
 	}{{"parallel", true, 0}, {"parallel with retries", true, 3}, {"serial with retries", false, 3}} {
 		t.Run(tc.name, func(t *testing.T) {
 			var bulk, single atomic.Int64
+			hit := make(chan struct{}, 1)
 			mux := http.NewServeMux()
 			mux.HandleFunc("/api/v3/orgs/org/properties/values", func(w http.ResponseWriter, r *http.Request) {
 				bulk.Add(1)
+				select {
+				case hit <- struct{}{}:
+				default:
+				}
 				w.Header().Set("Retry-After", "60")
 				w.WriteHeader(http.StatusForbidden)
 				_, _ = w.Write([]byte(`{"message":"limited","documentation_url":"https://docs.github.com/rest/overview/rate-limits-for-the-rest-api#about-secondary-rate-limits"}`))
@@ -591,10 +596,18 @@ func TestLoadCustomPropertiesSnapshotLegacyTransportHonoursTheDeadline(t *testin
 				t.Fatal(err)
 			}
 
-			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			// The deadline of the load is simulated by cancelling its context once the bulk endpoint has answered.
+			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			loaded := make(chan map[string][]*github.CustomPropertyValue, 1)
 			go func() { loaded <- loadCustomPropertiesSnapshot(ctx, client, "org") }()
+			select {
+			case <-hit:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the load never reached the bulk endpoint")
+			}
+			time.Sleep(100 * time.Millisecond)
+			cancel()
 			select {
 			case snapshot := <-loaded:
 				if snapshot != nil {
@@ -607,10 +620,23 @@ func TestLoadCustomPropertiesSnapshotLegacyTransportHonoursTheDeadline(t *testin
 				t.Errorf("the bulk endpoint was requested %d times, want 1", got)
 			}
 
-			// The fallback of the readers is not held back by the cancelled load.
-			props, _, err := client.Repositories.GetAllCustomPropertyValues(context.Background(), "org", "r")
-			if err != nil || len(props) != 1 || single.Load() != 1 {
-				t.Errorf("per-repository read: props=%v err=%v requests=%d", props, err, single.Load())
+			// The fallback of the readers is not held back by the cancelled load, nor by a lock it left behind.
+			type read struct {
+				props []*github.CustomPropertyValue
+				err   error
+			}
+			fallback := make(chan read, 1)
+			go func() {
+				props, _, err := client.Repositories.GetAllCustomPropertyValues(context.Background(), "org", "r")
+				fallback <- read{props, err}
+			}()
+			select {
+			case got := <-fallback:
+				if got.err != nil || len(got.props) != 1 || single.Load() != 1 {
+					t.Errorf("per-repository read: props=%v err=%v requests=%d", got.props, got.err, single.Load())
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the per-repository read after the cancelled load is blocked: the transport lock was not released")
 			}
 		})
 	}

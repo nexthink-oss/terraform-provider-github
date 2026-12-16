@@ -549,6 +549,53 @@ func TestSleepCtx(t *testing.T) {
 	})
 }
 
+// runCancelledAfter runs do with a context that it cancels 100 ms after hit is signalled (at once after that pause
+// when hit is nil), and returns what do returned. The cancellation is driven by the test and not by a deadline, so a
+// slow machine cannot expire the context before the request is in the transport. Every wait has a guard, so a
+// regression fails the test instead of hanging it.
+func runCancelledAfter(t *testing.T, hit <-chan struct{}, do func(ctx context.Context) error) error {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() { done <- do(ctx) }()
+
+	if hit != nil {
+		select {
+		case <-hit:
+		case err := <-done:
+			t.Fatalf("the request returned before it reached the server: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("the request never reached the server")
+		}
+	}
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatal("the request is still waiting long after its context was cancelled")
+		return nil
+	}
+}
+
+func getWith(client *http.Client, url string) func(ctx context.Context) error {
+	return func(ctx context.Context) error {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return err
+		}
+		resp, err := client.Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		return err
+	}
+}
+
 // Every wait of the legacy transport must end with the context of the request: a Retry-After or a reset time of
 // the rate limit can be far longer than the deadline of the caller. The serial lock must be free afterwards.
 func TestLegacyRateLimitTransportWaitsFollowTheRequestContext(t *testing.T) {
@@ -576,9 +623,14 @@ func TestLegacyRateLimitTransportWaitsFollowTheRequestContext(t *testing.T) {
 		}{{"parallel", true, 0}, {"parallel with retries", true, 3}, {"serial", false, 0}, {"serial with retries", false, 3}} {
 			t.Run(limit.name+"/"+mode.name, func(t *testing.T) {
 				var limited atomic.Int32
+				hit := make(chan struct{}, 1)
 				mux := http.NewServeMux()
 				mux.HandleFunc("/limited", func(w http.ResponseWriter, r *http.Request) {
 					limited.Add(1)
+					select {
+					case hit <- struct{}{}:
+					default:
+					}
 					limit.write(w)
 				})
 				mux.HandleFunc("/ok", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(`{}`)) })
@@ -587,28 +639,9 @@ func TestLegacyRateLimitTransportWaitsFollowTheRequestContext(t *testing.T) {
 
 				httpClient := LegacyRateLimitedHTTPClient(&http.Client{Transport: &http.Transport{}}, 0, 0, time.Second, mode.parallel, map[int]bool{500: true}, mode.retries)
 
-				ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-				defer cancel()
-				req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/limited", nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-
-				done := make(chan error, 1)
-				go func() {
-					resp, err := httpClient.Do(req)
-					if resp != nil {
-						_ = resp.Body.Close()
-					}
-					done <- err
-				}()
-				select {
-				case err := <-done:
-					if err == nil || !errors.Is(err, context.DeadlineExceeded) {
-						t.Fatalf("got %v, want an error wrapping %v", err, context.DeadlineExceeded)
-					}
-				case <-time.After(5 * time.Second):
-					t.Fatal("the request is still waiting for the rate limit long after its deadline")
+				err := runCancelledAfter(t, hit, getWith(httpClient, ts.URL+"/limited"))
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("got %v, want an error wrapping %v", err, context.Canceled)
 				}
 				if got := limited.Load(); got != 1 {
 					t.Errorf("the limited endpoint was requested %d times, want 1", got)
@@ -638,11 +671,16 @@ func TestLegacyRateLimitTransportWaitsFollowTheRequestContext(t *testing.T) {
 
 // The delay between two operations is a wait like any other.
 func TestLegacyRateLimitTransportDelayBetweenRequestsFollowsTheRequestContext(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(`{}`)) }))
+	var calls atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = w.Write([]byte(`{}`))
+	}))
 	defer ts.Close()
 
 	for _, parallel := range []bool{true, false} {
 		t.Run(fmt.Sprintf("parallel=%t", parallel), func(t *testing.T) {
+			calls.Store(0)
 			httpClient := LegacyRateLimitedHTTPClient(&http.Client{Transport: &http.Transport{}}, 0, time.Minute, 0, parallel, nil, 0)
 			resp, err := httpClient.Get(ts.URL)
 			if err != nil {
@@ -650,46 +688,19 @@ func TestLegacyRateLimitTransportDelayBetweenRequestsFollowsTheRequestContext(t 
 			}
 			_ = resp.Body.Close()
 
-			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-			defer cancel()
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL, nil)
-			if err != nil {
-				t.Fatal(err)
+			// The delay of a minute set by the first request is now pending, so the next one only waits.
+			if err := runCancelledAfter(t, nil, getWith(httpClient, ts.URL)); !errors.Is(err, context.Canceled) {
+				t.Fatalf("got %v, want an error wrapping %v", err, context.Canceled)
 			}
-			done := make(chan error, 1)
-			go func() {
-				resp, err := httpClient.Do(req)
-				if resp != nil {
-					_ = resp.Body.Close()
+			if !parallel {
+				// The cancelled request released the lock: the next one gets through it and waits on the delay too,
+				// instead of queueing behind a lock nobody will release.
+				if err := runCancelledAfter(t, nil, getWith(httpClient, ts.URL)); !errors.Is(err, context.Canceled) {
+					t.Fatalf("got %v, want an error wrapping %v", err, context.Canceled)
 				}
-				done <- err
-			}()
-			select {
-			case err := <-done:
-				if err == nil || !errors.Is(err, context.DeadlineExceeded) {
-					t.Fatalf("got %v, want an error wrapping %v", err, context.DeadlineExceeded)
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("the request is still waiting for the delay between operations long after its deadline")
 			}
-
-			// A request that is not cancelled still gets through the lock after the cancelled one.
-			ctx, cancel = context.WithTimeout(context.Background(), 100*time.Millisecond)
-			defer cancel()
-			req, _ = http.NewRequestWithContext(ctx, http.MethodGet, ts.URL, nil)
-			next := make(chan struct{})
-			go func() {
-				defer close(next)
-				resp, err := httpClient.Do(req)
-				if resp != nil {
-					_ = resp.Body.Close()
-				}
-				_ = err
-			}()
-			select {
-			case <-next:
-			case <-time.After(5 * time.Second):
-				t.Fatal("the request after the cancelled one is blocked: the transport lock was not released")
+			if got := calls.Load(); got != 1 {
+				t.Errorf("the server got %d requests, want only the first one", got)
 			}
 		})
 	}
