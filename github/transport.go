@@ -2,6 +2,7 @@ package github
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"log"
 	"net/http"
@@ -65,7 +66,10 @@ func (rlt *RateLimitTransport) RoundTrip(req *http.Request) (*http.Response, err
 	// for read and write requests. See isWriteMethod for the distinction between them.
 	if rlt.nextRequestDelay > 0 {
 		log.Printf("[DEBUG] Sleeping %s between operations", rlt.nextRequestDelay)
-		time.Sleep(rlt.nextRequestDelay)
+		if err := sleepCtx(req.Context(), rlt.nextRequestDelay); err != nil {
+			rlt.smartLock(false)
+			return nil, err
+		}
 	}
 
 	rlt.nextRequestDelay = rlt.calculateNextDelay(req.Method)
@@ -81,6 +85,7 @@ func (rlt *RateLimitTransport) RoundTrip(req *http.Request) (*http.Response, err
 	// See https://github.com/google/go-github/pull/986
 	r1, r2, err := drainBody(resp.Body)
 	if err != nil {
+		rlt.smartLock(false)
 		return nil, err
 	}
 	resp.Body = r1
@@ -93,8 +98,11 @@ func (rlt *RateLimitTransport) RoundTrip(req *http.Request) (*http.Response, err
 		retryAfter := arlErr.GetRetryAfter()
 		log.Printf("[DEBUG] Abuse detection mechanism triggered, sleeping for %s before retrying",
 			retryAfter)
-		time.Sleep(retryAfter)
+		err := sleepCtx(req.Context(), retryAfter)
 		rlt.smartLock(false)
+		if err != nil {
+			return nil, err
+		}
 		return rlt.RoundTrip(req)
 	}
 
@@ -103,8 +111,11 @@ func (rlt *RateLimitTransport) RoundTrip(req *http.Request) (*http.Response, err
 		retryAfter := time.Until(rlErr.Rate.Reset.Time)
 		log.Printf("[DEBUG] Rate limit %d reached, sleeping for %s (until %s) before retrying",
 			rlErr.Rate.Limit, retryAfter, time.Now().Add(retryAfter))
-		time.Sleep(retryAfter)
+		err := sleepCtx(req.Context(), retryAfter)
 		rlt.smartLock(false)
+		if err != nil {
+			return nil, err
+		}
 		return rlt.RoundTrip(req)
 	}
 
@@ -267,7 +278,19 @@ func (t *RetryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			return resp, err
 		}
 
-		time.Sleep(t.retryDelay)
+		// The last attempt has nothing to wait for: hand back what GitHub answered, even if the context is done by now.
+		if retry == t.maxRetries {
+			break
+		}
+
+		// The response being retried is dropped, so its body must not leak a connection.
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		// Never return a response together with an error.
+		if ctxErr := sleepCtx(req.Context(), t.retryDelay); ctxErr != nil {
+			return nil, ctxErr
+		}
 	}
 
 	return resp, err
@@ -291,5 +314,24 @@ func WithRetryableErrors(d map[int]bool) RetryTransportOption {
 func WithRetryDelay(d time.Duration) RetryTransportOption {
 	return func(rt *RetryTransport) {
 		rt.retryDelay = d
+	}
+}
+
+// sleepCtx waits for d, or returns the error of ctx as soon as it is done, whichever comes first. A context that is
+// already done wins over a zero or negative wait, so a cancelled request is never retried by accident.
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
 }

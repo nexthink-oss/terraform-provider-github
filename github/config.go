@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"log"
 	"net/http"
 	"net/url"
 	"path"
@@ -37,6 +38,8 @@ type Owner struct {
 	v4client       *githubv4.Client
 	StopContext    context.Context
 	IsOrganization bool
+	// cpCache is the refresh snapshot of repository custom properties. nil means no cache.
+	cpCache *customPropertiesCache
 }
 
 // GHECDataResidencyMatch is a regex to match a GitHub Enterprise Cloud data residency URL:
@@ -155,6 +158,8 @@ func (c *Config) ConfigureOwner(owner *Owner) (*Owner, error) {
 				owner.id = remoteOrg.GetID()
 				owner.IsOrganization = true
 			}
+		} else {
+			log.Printf("[DEBUG] Could not read %q as an organization, so bulk reads of its custom properties are off: %s", owner.name, err)
 		}
 	}
 
@@ -186,6 +191,7 @@ func (c *Config) Meta() (any, error) {
 	owner.v4client = v4client
 	owner.v3client = v3client
 	owner.StopContext = context.Background()
+	owner.cpCache = &customPropertiesCache{}
 
 	_, err = c.ConfigureOwner(&owner)
 	if err != nil {
