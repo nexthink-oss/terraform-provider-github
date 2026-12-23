@@ -2,12 +2,17 @@ package github
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 
+	"github.com/google/go-github/v81/github"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/resource"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
+	"github.com/stretchr/testify/require"
 )
 
 func TestAccGithubRepositoryCustomProperties(t *testing.T) {
@@ -118,5 +123,127 @@ func TestResourceGithubRepositoryCustomPropertiesImportRejectsOtherOwner(t *test
 	}
 	if !strings.Contains(err.Error(), `import owner "org-a" must match the configured GitHub owner "org-b"`) {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestResourceGithubRepositoryCustomPropertiesRemove(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		priorScope []any
+		scope      []any
+		destroy    bool
+		retry      bool
+		want       string
+	}{
+		{
+			name:  "unset an owned override and preserve imported Flux property",
+			scope: []any{"team", "sonar-scan-enabled"},
+			want:  `{"team":"new-team","sonar-scan-enabled":null}`,
+		},
+		{
+			name:       "release a key by removing it from the scope",
+			priorScope: []any{"team", "sonar-scan-enabled"},
+			scope:      []any{"team"},
+			want:       `{"team":"new-team"}`,
+		},
+		{
+			name: "preserve legacy update behavior without a scope",
+			want: `{"team":"new-team"}`,
+		},
+		{
+			name:       "destroy clears only the last owned key",
+			priorScope: []any{"sonar-scan-enabled"},
+			destroy:    true,
+			want:       `{"sonar-scan-enabled":null}`,
+		},
+		{
+			name:  "retry retains removed keys in state after a failed PATCH",
+			scope: []any{"team", "sonar-scan-enabled"},
+			retry: true,
+			want:  `{"team":"new-team","sonar-scan-enabled":null}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var patch map[string]json.RawMessage
+			rejectPatch := tc.retry
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /orgs/org/properties/schema", func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprint(w, `[{"property_name":"team","value_type":"string"},{"property_name":"sonar-scan-enabled","value_type":"true_false"}]`)
+			})
+			mux.HandleFunc("GET /repos/org/repo/properties/values", func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprint(w, `[{"property_name":"team","value":"new-team"},{"property_name":"sonar-scan-enabled","value":"false"},{"property_name":"gitops-promotion-class","value":"gold"}]`)
+			})
+			mux.HandleFunc("PATCH /repos/org/repo/properties/values", func(w http.ResponseWriter, r *http.Request) {
+				if rejectPatch {
+					http.Error(w, "rejected test PATCH", http.StatusBadRequest)
+					return
+				}
+				var body struct {
+					Properties []struct {
+						Name  string          `json:"property_name"`
+						Value json.RawMessage `json:"value"`
+					} `json:"properties"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				patch = make(map[string]json.RawMessage)
+				for _, property := range body.Properties {
+					if _, exists := patch[property.Name]; exists {
+						http.Error(w, "duplicate property name", http.StatusBadRequest)
+						return
+					}
+					patch[property.Name] = property.Value
+				}
+				w.WriteHeader(http.StatusNoContent)
+			})
+			client := github.NewClient(&http.Client{Transport: localRoundTripper{handler: mux}})
+			owner := &Owner{name: "org", v3client: client, cpCache: &customPropertiesCache{}}
+			ctx := context.Background()
+			resource := resourceGithubRepositoryCustomProperties()
+			data := resource.TestResourceData()
+			data.SetId("org:repo")
+			imported, err := resource.Importer.StateContext(ctx, data, owner)
+			require.NoError(t, err)
+			if tc.priorScope != nil {
+				require.NoError(t, imported[0].Set("managed_property_names", tc.priorScope))
+			}
+			state := imported[0].State()
+			require.Equal(t, "3", state.Attributes["property.#"])
+
+			config := map[string]any{
+				"repository_name": "repo",
+				"property": []any{map[string]any{
+					"name": "team", "value": []any{"new-team"},
+				}},
+			}
+			if tc.scope != nil {
+				config["managed_property_names"] = tc.scope
+			}
+			diff := &terraform.InstanceDiff{Destroy: true}
+			if !tc.destroy {
+				diff, err = resource.Diff(ctx, state, terraform.NewResourceConfigRaw(config), owner)
+				require.NoError(t, err)
+				require.NotNil(t, diff)
+			}
+			if tc.retry {
+				retained, diags := resource.Apply(ctx, state, diff, owner)
+				require.True(t, diags.HasError())
+				require.Equal(t, state.Attributes, retained.Attributes)
+				rejectPatch = false
+				state = retained
+			}
+			state, diags := resource.Apply(ctx, state, diff, owner)
+			require.False(t, diags.HasError(), "%+v", diags)
+			if tc.destroy {
+				require.Nil(t, state)
+			} else {
+				require.Equal(t, "1", state.Attributes["property.#"])
+			}
+			got, err := json.Marshal(patch)
+			require.NoError(t, err)
+			require.JSONEq(t, tc.want, string(got))
+		})
 	}
 }

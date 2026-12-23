@@ -18,6 +18,12 @@ func resourceGithubRepositoryCustomProperties() *schema.Resource {
 		ReadContext: resourceGithubRepositoryCustomPropertiesRead,
 		Update:      resourceGithubRepositoryCustomPropertiesCreateOrUpdate,
 		Delete:      resourceGithubRepositoryCustomPropertiesDelete,
+		CustomizeDiff: func(_ context.Context, d *schema.ResourceDiff, _ any) error {
+			if !d.NewValueKnown("property") || !d.NewValueKnown("managed_property_names") {
+				return nil
+			}
+			return validateRepositoryCustomPropertiesScope(d.Get("property").(*schema.Set).List(), d.Get("managed_property_names").(*schema.Set))
+		},
 		Importer: &schema.ResourceImporter{
 			StateContext: resourceGithubRepositoryCustomPropertiesImport,
 		},
@@ -28,6 +34,12 @@ func resourceGithubRepositoryCustomProperties() *schema.Resource {
 				Required:    true,
 				ForceNew:    true,
 				Description: "Name of the repository.",
+			},
+			"managed_property_names": {
+				Type:        schema.TypeSet,
+				Optional:    true,
+				Elem:        &schema.Schema{Type: schema.TypeString},
+				Description: "Property names owned by this resource. A nonempty set must include every configured property name and limits which values can be unset.",
 			},
 			"property": {
 				Type:        schema.TypeSet,
@@ -58,6 +70,19 @@ func resourceGithubRepositoryCustomProperties() *schema.Resource {
 	}
 }
 
+func validateRepositoryCustomPropertiesScope(properties []any, scope *schema.Set) error {
+	if scope.Len() == 0 {
+		return nil
+	}
+	for _, property := range properties {
+		name := property.(map[string]any)["name"].(string)
+		if !scope.Contains(name) {
+			return fmt.Errorf("property %q must be included in managed_property_names", name)
+		}
+	}
+	return nil
+}
+
 // resourceGithubRepositoryCustomPropertiesHash creates a hash for a property block
 // that includes both the name and all values to ensure changes are detected
 func resourceGithubRepositoryCustomPropertiesHash(v any) int {
@@ -84,6 +109,14 @@ func resourceGithubRepositoryCustomPropertiesCreateOrUpdate(d *schema.ResourceDa
 
 	repoName := d.Get("repository_name").(string)
 	properties := d.Get("property").(*schema.Set).List()
+	scope := d.Get("managed_property_names").(*schema.Set)
+	if !d.IsNewResource() {
+		// Keep the previous property names on error. See Ownership and removal in the resource documentation.
+		d.Partial(true)
+	}
+	if err := validateRepositoryCustomPropertiesScope(properties, scope); err != nil {
+		return err
+	}
 
 	// Get all organization custom property definitions to determine types
 	orgProperties, _, err := client.Organizations.GetAllCustomProperties(ctx, owner)
@@ -101,6 +134,7 @@ func resourceGithubRepositoryCustomPropertiesCreateOrUpdate(d *schema.ResourceDa
 
 	// Build custom properties for this repository
 	customProperties := make([]*github.CustomPropertyValue, 0, len(properties))
+	includedNames := make(map[string]bool, len(properties))
 
 	for _, propBlock := range properties {
 		propMap := propBlock.(map[string]any)
@@ -124,6 +158,18 @@ func resourceGithubRepositoryCustomPropertiesCreateOrUpdate(d *schema.ResourceDa
 		}
 
 		customProperties = append(customProperties, customProperty)
+		includedNames[propertyName] = true
+	}
+
+	if scope.Len() > 0 && !d.IsNewResource() {
+		previous, _ := d.GetChange("property")
+		for _, property := range previous.(*schema.Set).List() {
+			name := property.(map[string]any)["name"].(string)
+			if scope.Contains(name) && !includedNames[name] {
+				customProperties = append(customProperties, &github.CustomPropertyValue{PropertyName: name, Value: nil})
+				includedNames[name] = true
+			}
+		}
 	}
 
 	meta.(*Owner).cpCache.disable()
@@ -136,7 +182,11 @@ func resourceGithubRepositoryCustomPropertiesCreateOrUpdate(d *schema.ResourceDa
 
 	d.SetId(buildCustomPropertiesID(owner, repoName))
 
-	return readGithubRepositoryCustomProperties(ctx, d, meta, false)
+	if err := readGithubRepositoryCustomProperties(ctx, d, meta, false); err != nil {
+		return err
+	}
+	d.Partial(false)
+	return nil
 }
 
 // resourceGithubRepositoryCustomPropertiesRead takes the context of the operation, which Terraform cancels when the
@@ -223,13 +273,8 @@ func resourceGithubRepositoryCustomPropertiesDelete(d *schema.ResourceData, meta
 		return err
 	}
 
-	// Get properties from state - these are the ones we need to remove
 	properties := d.Get("property").(*schema.Set).List()
-
-	// If there are no properties in state, nothing to delete
-	if len(properties) == 0 {
-		return nil
-	}
+	scope := d.Get("managed_property_names").(*schema.Set)
 
 	// Build list of properties to remove (set to nil)
 	customProperties := make([]*github.CustomPropertyValue, 0, len(properties))
@@ -237,6 +282,9 @@ func resourceGithubRepositoryCustomPropertiesDelete(d *schema.ResourceData, meta
 	for _, propBlock := range properties {
 		propMap := propBlock.(map[string]any)
 		propertyName := propMap["name"].(string)
+		if scope.Len() > 0 && !scope.Contains(propertyName) {
+			continue
+		}
 
 		customProperty := &github.CustomPropertyValue{
 			PropertyName: propertyName,
@@ -244,6 +292,9 @@ func resourceGithubRepositoryCustomPropertiesDelete(d *schema.ResourceData, meta
 		}
 
 		customProperties = append(customProperties, customProperty)
+	}
+	if len(customProperties) == 0 {
+		return nil
 	}
 
 	meta.(*Owner).cpCache.disable()
