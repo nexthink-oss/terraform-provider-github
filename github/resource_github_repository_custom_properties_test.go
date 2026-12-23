@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/google/go-github/v81/github"
+	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/resource"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
@@ -123,6 +124,55 @@ func TestResourceGithubRepositoryCustomPropertiesImportRejectsOtherOwner(t *test
 	}
 	if !strings.Contains(err.Error(), `import owner "org-a" must match the configured GitHub owner "org-b"`) {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestResourceGithubRepositoryCustomPropertiesPlanScope(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		propertyNames []cty.Value
+		wantError     string
+	}{
+		{
+			name:          "reject a configured property missing from the scope",
+			propertyNames: []cty.Value{cty.StringVal("team")},
+			wantError:     `property "team" must be included in managed_property_names`,
+		},
+		{
+			name:          "defer validation when the property name is unknown",
+			propertyNames: []cty.Value{cty.UnknownVal(cty.String)},
+		},
+		{
+			name:          "reject a known out-of-scope name alongside an unknown name",
+			propertyNames: []cty.Value{cty.UnknownVal(cty.String), cty.StringVal("team")},
+			wantError:     `property "team" must be included in managed_property_names`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resource := resourceGithubRepositoryCustomProperties()
+			properties := make([]cty.Value, 0, len(tc.propertyNames))
+			for _, name := range tc.propertyNames {
+				properties = append(properties, cty.ObjectVal(map[string]cty.Value{
+					"name":  name,
+					"value": cty.SetVal([]cty.Value{cty.StringVal("platform")}),
+				}))
+			}
+			rawConfig := cty.ObjectVal(map[string]cty.Value{
+				"repository_name":        cty.StringVal("repo"),
+				"managed_property_names": cty.SetVal([]cty.Value{cty.StringVal("environment")}),
+				"property":               cty.SetVal(properties),
+			})
+			config := terraform.NewResourceConfigShimmed(rawConfig, resource.CoreConfigSchema())
+			priorState := &terraform.InstanceState{RawConfig: rawConfig}
+
+			diff, err := resource.Diff(context.Background(), priorState, config, nil)
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, diff)
+		})
 	}
 }
 

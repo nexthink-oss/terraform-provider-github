@@ -18,12 +18,8 @@ func resourceGithubRepositoryCustomProperties() *schema.Resource {
 		ReadContext: resourceGithubRepositoryCustomPropertiesRead,
 		Update:      resourceGithubRepositoryCustomPropertiesCreateOrUpdate,
 		Delete:      resourceGithubRepositoryCustomPropertiesDelete,
-		CustomizeDiff: func(_ context.Context, d *schema.ResourceDiff, _ any) error {
-			if !d.NewValueKnown("property") || !d.NewValueKnown("managed_property_names") {
-				return nil
-			}
-			return validateRepositoryCustomPropertiesScope(d.Get("property").(*schema.Set).List(), d.Get("managed_property_names").(*schema.Set))
-		},
+
+		CustomizeDiff: resourceGithubRepositoryCustomPropertiesValidateScopePlan,
 		Importer: &schema.ResourceImporter{
 			StateContext: resourceGithubRepositoryCustomPropertiesImport,
 		},
@@ -70,15 +66,35 @@ func resourceGithubRepositoryCustomProperties() *schema.Resource {
 	}
 }
 
-func validateRepositoryCustomPropertiesScope(properties []any, scope *schema.Set) error {
-	if scope.Len() == 0 {
+func resourceGithubRepositoryCustomPropertiesValidateScopePlan(_ context.Context, d *schema.ResourceDiff, _ any) error {
+	config := d.GetRawConfig()
+	if config.IsNull() || !config.IsKnown() {
 		return nil
 	}
-	for _, property := range properties {
-		name := property.(map[string]any)["name"].(string)
-		if !scope.Contains(name) {
-			return fmt.Errorf("property %q must be included in managed_property_names", name)
+	configuredScope := config.GetAttr("managed_property_names")
+	properties := config.GetAttr("property")
+	if configuredScope.IsNull() || !configuredScope.IsWhollyKnown() || properties.IsNull() || !properties.IsKnown() {
+		return nil
+	}
+	scope := d.Get("managed_property_names").(*schema.Set)
+	for _, property := range properties.AsValueSlice() {
+		if property.IsNull() || !property.IsKnown() {
+			continue
 		}
+		name := property.GetAttr("name")
+		if !name.IsKnown() || name.IsNull() {
+			continue
+		}
+		if err := validateRepositoryCustomPropertyScope(name.AsString(), scope); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateRepositoryCustomPropertyScope(name string, scope *schema.Set) error {
+	if scope.Len() > 0 && !scope.Contains(name) {
+		return fmt.Errorf("property %q must be included in managed_property_names", name)
 	}
 	return nil
 }
@@ -114,8 +130,11 @@ func resourceGithubRepositoryCustomPropertiesCreateOrUpdate(d *schema.ResourceDa
 		// Keep the previous property names on error. See Ownership and removal in the resource documentation.
 		d.Partial(true)
 	}
-	if err := validateRepositoryCustomPropertiesScope(properties, scope); err != nil {
-		return err
+	for _, property := range properties {
+		name := property.(map[string]any)["name"].(string)
+		if err := validateRepositoryCustomPropertyScope(name, scope); err != nil {
+			return err
+		}
 	}
 
 	// Get all organization custom property definitions to determine types
