@@ -97,6 +97,10 @@ resource "github_repository_custom_properties" "frontend" {
 - `property` (Block Set, Min: 1) Set of custom properties for this repository. (see [below for nested schema](#nestedblock--property))
 - `repository_name` (String) Name of the repository.
 
+### Optional
+
+- `managed_property_names` (Set of String) Property names owned by this resource. A nonempty set must include every configured property name and limits which values can be unset.
+
 ### Read-Only
 
 - `id` (String) The ID of this resource.
@@ -109,6 +113,35 @@ Required:
 - `name` (String) Name of the custom property.
 - `value` (Set of String) Value(s) of the custom property.
 
+## Ownership and removal
+
+Set `managed_property_names` to the names whose repository values this resource owns when multiple systems write custom properties on the same repository. Include every configured `property.name`. Keep the scope independent of which overrides are currently configured. Organization custom property definitions can be shared across systems, so use the owners of the repository values to determine the scope.
+
+During an update, removing a `property` block for an in-scope name unsets its repository override. GitHub then uses the organization default, if one is defined. Removing a name from both the `property` blocks and the scope releases it to another writer with its value intact. An update that fails preserves the prior state so Terraform can retry the unset.
+
+When the resource is destroyed, it unsets the names tracked in state that are in the stored scope. An omitted or empty scope leaves omitted properties alone on update and unsets every tracked name on destroy.
+
+For example, a repository can use this resource for the Sonar override and the team value while a catalog writer manages its promotion properties.
+
+```terraform
+resource "github_repository_custom_properties" "example" {
+  repository_name        = "example-repo"
+  managed_property_names = ["sonar-scan-enabled", "team"]
+
+  property {
+    name  = "sonar-scan-enabled"
+    value = ["false"]
+  }
+
+  property {
+    name  = "team"
+    value = ["platform"]
+  }
+}
+```
+
+Delete the Sonar `property` block and keep `sonar-scan-enabled` in the scope to restore the organization default.
+
 ## Import
 
 GitHub Repository Custom Properties can be imported using an ID made up of the organization name and repository name, separated by a `:` character. The organization must be the provider's configured owner (compared case-insensitively), e.g.
@@ -117,4 +150,4 @@ GitHub Repository Custom Properties can be imported using an ID made up of the o
 terraform import github_repository_custom_properties.example <organization-name>:<repo-name>
 ```
 
-~> **Note:** Import adopts every custom property that has a value on the repository, because the importer cannot see the configuration. If the configuration sets fewer properties, the next plan shows an in-place update that drops the others from state. Applying it sends only the configured properties, so the others keep their values on GitHub and stay unmanaged by Terraform.
+~> **Note:** Import records every custom property that has a value on the repository. On a shared repository, configure and apply `managed_property_names` and the intended `property` blocks before destroying the resource. An in-place update drops imported entries outside the scope from state and preserves their repository values.
