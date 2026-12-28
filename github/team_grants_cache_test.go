@@ -1,7 +1,6 @@
 package github
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -75,7 +74,6 @@ type tgServer struct {
 	redirect   int // status that redirects the writes on a renamed repository, none when 0
 	deleteCode int
 	deleteMsg  string
-	deletable  string // repository whose grants can be deleted whatever deleteCode says
 	lists      map[string]int
 	singles    int
 	deletes    []string
@@ -157,7 +155,7 @@ func newTGServer(t *testing.T) *tgServer {
 			w.WriteHeader(http.StatusNoContent)
 		case http.MethodDelete:
 			s.deletes = append(s.deletes, r.PathValue("repo"))
-			if s.deleteCode != 0 && r.PathValue("repo") != s.deletable {
+			if s.deleteCode != 0 {
 				http.Error(w, fmt.Sprintf(`{"message":%q}`, s.deleteMsg), s.deleteCode)
 				return
 			}
@@ -595,9 +593,9 @@ func TestTeamRepositoryReadReportsErrors(t *testing.T) {
 func TestTeamRepositoryDelete(t *testing.T) {
 	const notFound = "Not Found"
 	for name, tc := range map[string]struct {
-		setup       func(*tgServer)
-		wantErr     string
-		wantDeletes string
+		setup   func(*tgServer)
+		wantErr string
+		notSent bool // no DELETE may reach GitHub
 	}{
 		"deleted": {setup: func(*tgServer) {}},
 		// The name may belong to another repository now, so not even a visible team that is missing from the list proves
@@ -606,21 +604,11 @@ func TestTeamRepositoryDelete(t *testing.T) {
 			s.deleteCode, s.deleteMsg = http.StatusNotFound, notFound
 			s.grants["a"] = []tgGrant{{9, "push", "direct"}}
 		}},
-		"repository not found": {wantErr: notFound, setup: func(s *tgServer) {
-			s.deleteCode, s.deleteMsg = http.StatusNotFound, notFound
+		"repository not found": {wantErr: "repository", notSent: true, setup: func(s *tgServer) {
 			s.repoStatus = http.StatusNotFound
 		}},
-		"repository unreadable": {wantErr: notFound, setup: func(s *tgServer) {
-			s.deleteCode, s.deleteMsg = http.StatusNotFound, notFound
+		"repository unreadable": {wantErr: "repository", notSent: true, setup: func(s *tgServer) {
 			s.repoStatus = http.StatusInternalServerError
-		}},
-		"renamed": {wantDeletes: "a new", setup: func(s *tgServer) {
-			s.deleteCode, s.deleteMsg = http.StatusNotFound, notFound
-			s.renamed["a"], s.deletable = "new", "new"
-		}},
-		"renamed and not found": {wantErr: notFound, wantDeletes: "a new", setup: func(s *tgServer) {
-			s.deleteCode, s.deleteMsg = http.StatusNotFound, notFound
-			s.renamed["a"] = "new"
 		}},
 		"archived": {wantErr: "archived", setup: func(s *tgServer) {
 			s.deleteCode, s.deleteMsg = http.StatusForbidden, "Repository was archived so is read-only."
@@ -640,8 +628,8 @@ func TestTeamRepositoryDelete(t *testing.T) {
 			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
 				t.Fatalf("got error %v, want one with %q", err, tc.wantErr)
 			}
-			if got, want := strings.Join(s.deletes, " "), cmp.Or(tc.wantDeletes, "a"); got != want {
-				t.Errorf("got deletes on %q, want %q", got, want)
+			if sent := len(s.deletes) > 0; sent == tc.notSent {
+				t.Errorf("got deletes on %v", s.deletes)
 			}
 		})
 	}
@@ -817,20 +805,15 @@ func TestTeamRepositoryWritesOnARedirect(t *testing.T) {
 			s.renamed["a"], s.redirect = "new", status
 			return s
 		}
+		// The renamed repository may have the grant of another instance, so the delete must not reach it.
 		t.Run(fmt.Sprintf("delete %d", status), func(t *testing.T) {
 			s := newServer(t)
-			if err := resourceGithubTeamRepositoryDelete(r.Data(tgState(1, "a")), s.owner()); err != nil {
-				t.Fatal(err)
+			err := resourceGithubTeamRepositoryDelete(r.Data(tgState(1, "a")), s.owner())
+			if err == nil || !strings.Contains(err.Error(), "new") {
+				t.Errorf("got error %v, want one with the new name", err)
 			}
-			if got := strings.Join(s.deletes, " "); got != "new" {
-				t.Errorf("got deletes on %q, want new", got)
-			}
-		})
-		t.Run(fmt.Sprintf("refused delete %d", status), func(t *testing.T) {
-			s := newServer(t)
-			s.deleteCode, s.deleteMsg = http.StatusForbidden, "refused"
-			if err := resourceGithubTeamRepositoryDelete(r.Data(tgState(1, "a")), s.owner()); err == nil {
-				t.Error("the grant still exists, so the delete must fail")
+			if len(s.deletes) != 0 {
+				t.Errorf("got deletes on %v, want none", s.deletes)
 			}
 		})
 		for name, write := range map[string]func(*schema.ResourceData, any) error{
@@ -857,6 +840,48 @@ func TestTeamRepositoryWritesOnARedirect(t *testing.T) {
 		owner := (&tgServer{Server: server}).owner()
 		if err := resourceGithubTeamRepositoryDelete(r.Data(tgState(1, "a")), owner); err == nil {
 			t.Error("nothing was deleted, so the delete must fail")
+		}
+	})
+}
+
+// With create_before_destroy the new grant is written before the old one is deleted. When both are the same grant in
+// GitHub, that delete must not revoke it.
+func TestTeamRepositoryCreateBeforeDestroy(t *testing.T) {
+	r := resourceGithubTeamRepository()
+	for _, redirect := range []int{0, http.StatusMovedPermanently, http.StatusFound, http.StatusTemporaryRedirect} {
+		t.Run(fmt.Sprintf("renamed repository, redirect %d", redirect), func(t *testing.T) {
+			s := newTGServer(t)
+			s.renamed["old"], s.redirect = "new", redirect
+			owner := s.owner()
+			if err := resourceGithubTeamRepositoryCreate(r.Data(tgState(1, "new")), owner); err != nil {
+				t.Fatal(err)
+			}
+			if err := resourceGithubTeamRepositoryDelete(r.Data(tgState(1, "old")), owner); err != nil {
+				t.Errorf("the old instance has nothing left to delete: %s", err)
+			}
+			if len(s.deletes) != 0 {
+				t.Errorf("got deletes on %v, want none", s.deletes)
+			}
+			// The grant of another team is not the one just created.
+			if err := resourceGithubTeamRepositoryDelete(r.Data(tgState(2, "new")), owner); err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Join(s.deletes, " "); got != "new" {
+				t.Errorf("got deletes on %q, want new", got)
+			}
+		})
+	}
+	t.Run("same repository", func(t *testing.T) {
+		s := newTGServer(t)
+		owner := s.owner()
+		if err := resourceGithubTeamRepositoryCreate(r.Data(tgState(1, "MyRepo")), owner); err != nil {
+			t.Fatal(err)
+		}
+		if err := resourceGithubTeamRepositoryDelete(r.Data(tgState(1, "myrepo")), owner); err != nil {
+			t.Fatal(err)
+		}
+		if len(s.deletes) != 0 {
+			t.Errorf("got deletes on %v, want none", s.deletes)
 		}
 	})
 }

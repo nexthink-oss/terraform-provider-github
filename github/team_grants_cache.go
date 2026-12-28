@@ -35,6 +35,7 @@ type teamGrantsCache struct {
 }
 
 type repositoryTeamGrants struct {
+	created  map[int64]bool   // teams granted access by this provider process, guarded by teamGrantsCache.mu
 	loaded   chan struct{}    // closed when the listing is over; byTeam is written before that
 	byTeam   map[int64]string // permission of each team with a direct grant, nil when the listing failed
 	disabled bool             // guarded by teamGrantsCache.mu
@@ -55,6 +56,29 @@ func (c *teamGrantsCache) disable(repoName string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.entry(repoName).disabled = true
+}
+
+// markCreated records that this process created the grant of a team, so that isCreated can tell it from an older one.
+func (c *teamGrantsCache) markCreated(repoName string, teamID int64) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry := c.entry(repoName)
+	if entry.created == nil {
+		entry.created = make(map[int64]bool)
+	}
+	entry.created[teamID] = true
+}
+
+func (c *teamGrantsCache) isCreated(repoName string, teamID int64) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.entry(repoName).created[teamID]
 }
 
 // entry returns the grants of a repository, creating them when needed. c.mu must be held.

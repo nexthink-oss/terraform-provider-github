@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/google/go-github/v81/github"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
@@ -103,6 +104,7 @@ func resourceGithubTeamRepositoryCreate(d *schema.ResourceData, meta any) error 
 	}
 
 	d.SetId(buildTwoPartID(strconv.FormatInt(teamId, 10), repoName))
+	meta.(*Owner).teamGrants.markCreated(repoName, teamId)
 
 	// The grant exists. An error would taint it, and the next apply would delete and create it again.
 	if err = readTeamRepositoryAfterWrite(ctx, d, meta); err != nil {
@@ -272,31 +274,27 @@ func resourceGithubTeamRepositoryDelete(d *schema.ResourceData, meta any) error 
 	repoName := d.Get("repository").(string)
 	ctx := context.WithValue(context.Background(), ctxId, d.Id())
 
-	meta.(*Owner).teamGrants.disable(repoName)
-	resp, err := client.Teams.RemoveTeamRepoByID(ctx, orgId, teamId, orgName, repoName) //nolint:staticcheck
-	err = checkWritten(http.MethodDelete, resp, err)
-	if !isNotFound(err) && !errors.Is(err, errWriteRedirected) {
-		return err
+	// Look at the name that the repository has now. After a rename GitHub may lead a delete on the old name to the new
+	// one, which can be the grant of another instance.
+	repo, _, err := client.Repositories.Get(ctx, orgName, repoName)
+	if err != nil {
+		return fmt.Errorf("reading the repository %s before removing team %s from it: %w", repoName, teamIdString, err)
+	}
+	name := repo.GetName()
+	if meta.(*Owner).teamGrants.isCreated(name, teamId) {
+		// A replacement with create_before_destroy: the new instance has this same grant.
+		log.Printf("[INFO] Keeping the access of team %s to repo %s, which was granted in this run", teamIdString, name)
+		return nil
+	}
+	if !strings.EqualFold(name, repoName) {
+		return fmt.Errorf("the repository %s is now called %s, so team %s was not removed from it: refresh the state and try again", repoName, name, teamIdString)
 	}
 
-	// A 404 does not prove that the grant is gone: the repository may have been renamed, even if another one has its name
-	// now, or the token may lack access. Forgetting a grant that still exists would leave the team with access that nobody
-	// manages, so the error is returned unless GitHub redirects to the new name and the grant is deleted there. A refresh
-	// removes from the state a grant that is really gone.
-	repo, _, repoErr := client.Repositories.Get(ctx, orgName, repoName)
-	if repoErr != nil {
-		log.Printf("[WARN] Cannot read repo %s to look for a new name: %s", repoName, repoErr)
-		return err
-	}
-	newRepoName := repo.GetName()
-	if newRepoName == repoName {
-		return err
-	}
-	log.Printf("[INFO] Repo name has changed %s -> %s. "+
-		"Try deleting team repository again.",
-		repoName, newRepoName)
-	meta.(*Owner).teamGrants.disable(newRepoName)
-	resp, err = client.Teams.RemoveTeamRepoByID(ctx, orgId, teamId, orgName, newRepoName) //nolint:staticcheck
+	// A 404 is an error too. It does not prove that the grant is gone: another repository may have the name now, or the
+	// token may lack access. Forgetting a grant that still exists would leave the team with access that nobody manages. A
+	// refresh removes from the state a grant that is really gone.
+	meta.(*Owner).teamGrants.disable(repoName)
+	resp, err := client.Teams.RemoveTeamRepoByID(ctx, orgId, teamId, orgName, repoName) //nolint:staticcheck
 	return checkWritten(http.MethodDelete, resp, err)
 }
 
