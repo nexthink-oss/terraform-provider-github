@@ -40,6 +40,8 @@ type Owner struct {
 	IsOrganization bool
 	// cpCache is the refresh snapshot of repository custom properties. nil means no cache.
 	cpCache *customPropertiesCache
+	// teamGrants is the refresh snapshot of the team grants of each repository. nil means no cache.
+	teamGrants *teamGrantsCache
 }
 
 // GHECDataResidencyMatch is a regex to match a GitHub Enterprise Cloud data residency URL:
@@ -192,6 +194,7 @@ func (c *Config) Meta() (any, error) {
 	owner.v3client = v3client
 	owner.StopContext = context.Background()
 	owner.cpCache = &customPropertiesCache{}
+	owner.teamGrants = &teamGrantsCache{}
 
 	_, err = c.ConfigureOwner(&owner)
 	if err != nil {
