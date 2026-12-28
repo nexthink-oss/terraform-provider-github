@@ -806,15 +806,29 @@ func TestTeamRepositoryWritesOnARedirect(t *testing.T) {
 			s.renamed["a"], s.redirect = "new", status
 			return s
 		}
-		// The renamed repository may have the grant of another instance, so the delete must not reach it.
-		t.Run(fmt.Sprintf("delete %d", status), func(t *testing.T) {
+		// Without a refresh the state has the old name after a rename, and Terraform replaces the grant: it deletes it with
+		// the old name and creates it with the new one.
+		t.Run(fmt.Sprintf("replacement after a rename %d", status), func(t *testing.T) {
 			s := newServer(t)
-			err := resourceGithubTeamRepositoryDelete(r.Data(tgState(1, "a")), s.owner())
-			if err == nil || !strings.Contains(err.Error(), "new") {
-				t.Errorf("got error %v, want one with the new name", err)
+			owner := s.owner()
+			if err := resourceGithubTeamRepositoryDelete(r.Data(tgState(1, "a")), owner); err != nil {
+				t.Fatal(err)
 			}
-			if len(s.deletes) != 0 {
-				t.Errorf("got deletes on %v, want none", s.deletes)
+			if got := strings.Join(s.deletes, " "); got != "new" {
+				t.Errorf("got deletes on %q, want new", got)
+			}
+			if err := resourceGithubTeamRepositoryCreate(r.Data(tgState(1, "new")), owner); err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Join(s.puts, " "); got != "new" {
+				t.Errorf("got writes on %q, want new", got)
+			}
+		})
+		t.Run(fmt.Sprintf("refused delete after a rename %d", status), func(t *testing.T) {
+			s := newServer(t)
+			s.deleteCode, s.deleteMsg = http.StatusNotFound, "Not Found"
+			if err := resourceGithubTeamRepositoryDelete(r.Data(tgState(1, "a")), s.owner()); err == nil {
+				t.Error("nothing was deleted, so the delete must fail")
 			}
 		})
 		// A create through the old name could write the grant of another instance without knowing it.

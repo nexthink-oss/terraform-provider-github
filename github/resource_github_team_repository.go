@@ -290,7 +290,8 @@ func resourceGithubTeamRepositoryDelete(d *schema.ResourceData, meta any) error 
 		log.Printf("[INFO] Keeping the access of team %s to repo %s, which was granted in this run", teamIdString, repoName)
 		return nil
 	}
-	// After a rename GitHub may lead a delete on the old name to the new one.
+	// Without a refresh the state has the old name of a renamed repository. Terraform then replaces the grant and starts
+	// with this delete, so it must work. It goes to the new name, because net/http can turn a redirected one into a GET.
 	name, err := currentRepositoryName(ctx, client, orgName, repoName)
 	if err != nil {
 		return err
@@ -300,7 +301,8 @@ func resourceGithubTeamRepositoryDelete(d *schema.ResourceData, meta any) error 
 		return nil
 	}
 	if !strings.EqualFold(name, repoName) {
-		return fmt.Errorf("the repository %s is now called %s, so team %s was not removed from it: refresh the state and try again", repoName, name, teamIdString)
+		log.Printf("[INFO] Repo name has changed %s -> %s, removing team %s from the new name", repoName, name, teamIdString)
+		repoName = name
 	}
 
 	// A 404 is an error too. It does not prove that the grant is gone: another repository may have the name now, or the
