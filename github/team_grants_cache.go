@@ -36,7 +36,7 @@ type teamGrantsCache struct {
 
 type repositoryTeamGrants struct {
 	loaded   chan struct{}    // closed when the listing is over; byTeam is written before that
-	byTeam   map[int64]string // see listTeamGrants, nil when the listing failed
+	byTeam   map[int64]string // permission of each team with a direct grant, nil when the listing failed
 	disabled bool             // guarded by teamGrantsCache.mu
 }
 
@@ -114,7 +114,7 @@ func (c *teamGrantsCache) lookup(ctx context.Context, client *github.Client, own
 func (c *teamGrantsCache) load(ctx context.Context, client *github.Client, owner, repoName string, entry *repositoryTeamGrants) {
 	defer close(entry.loaded)
 
-	byTeam, err := listTeamGrants(ctx, client, owner, repoName)
+	byTeam, err := listDirectTeamGrants(ctx, client, owner, repoName)
 	refused := err != nil && isListRefused(ctx, client, owner, repoName, err)
 	if ctx.Err() != nil {
 		return // cancelled: it says nothing about the endpoint
@@ -159,9 +159,8 @@ func isNotFound(err error) bool {
 	return errors.As(err, &ghErr) && ghErr.Response.StatusCode == http.StatusNotFound
 }
 
-// listTeamGrants returns every team with access to the repository: the permission of a direct grant, or "" when the
-// team is listed with another source of access. Such a team may have a direct grant too.
-func listTeamGrants(ctx context.Context, client *github.Client, owner, repoName string) (map[int64]string, error) {
+// listDirectTeamGrants returns the permission of every team with a direct grant on the repository.
+func listDirectTeamGrants(ctx context.Context, client *github.Client, owner, repoName string) (map[int64]string, error) {
 	byTeam := make(map[int64]string)
 	for page := 1; page != 0; {
 		req, err := client.NewRequest(http.MethodGet, fmt.Sprintf("repos/%s/%s/teams?per_page=100&page=%d", url.PathEscape(owner), url.PathEscape(repoName), page), nil)
@@ -185,10 +184,6 @@ func listTeamGrants(ctx context.Context, client *github.Client, owner, repoName 
 				byTeam[team.ID] = team.Permission
 			case "":
 				return nil, errors.New("the server does not report the access source of the teams")
-			default:
-				if _, listed := byTeam[team.ID]; !listed {
-					byTeam[team.ID] = ""
-				}
 			}
 		}
 		page = resp.NextPage

@@ -277,38 +277,23 @@ func resourceGithubTeamRepositoryDelete(d *schema.ResourceData, meta any) error 
 		return err
 	}
 
-	// A 404 does not prove that the grant is gone: the repository may have been renamed, or the token may lack access.
-	// Forgetting a grant that still exists would leave the team with access that nobody manages.
+	// A 404 does not prove that the grant is gone: the repository may have been renamed, even if another one has its name
+	// now, or the token may lack access. Forgetting a grant that still exists would leave the team with access that nobody
+	// manages, so the 404 is returned unless GitHub redirects to the new name and the grant is deleted there. A refresh
+	// removes from the state a grant that is really gone.
 	repo, _, repoErr := client.Repositories.Get(ctx, orgName, repoName)
 	if repoErr != nil {
-		log.Printf("[WARN] Cannot confirm that team %s has no access to repo %s: %s", teamIdString, repoName, repoErr)
+		log.Printf("[WARN] Cannot read repo %s to look for a new name: %s", repoName, repoErr)
 		return err
 	}
-	if newRepoName := repo.GetName(); newRepoName != repoName {
-		log.Printf("[INFO] Repo name has changed %s -> %s. "+
-			"Try deleting team repository again.",
-			repoName, newRepoName)
-		repoName = newRepoName
-		meta.(*Owner).teamGrants.disable(repoName)
-		_, err = client.Teams.RemoveTeamRepoByID(ctx, orgId, teamId, orgName, repoName) //nolint:staticcheck
-		if !isNotFound(err) {
-			return err
-		}
-	}
-
-	grants, listErr := listTeamGrants(ctx, client, orgName, repoName)
-	if listErr != nil {
-		log.Printf("[WARN] Cannot confirm that team %s has no access to repo %s: %s", teamIdString, repoName, listErr)
+	newRepoName := repo.GetName()
+	if newRepoName == repoName {
 		return err
 	}
-	if _, listed := grants[teamId]; listed {
-		return err
-	}
-	// GitHub lists only the teams that the token can see, so a secret team may be missing and still have access.
-	if _, _, teamErr := client.Teams.GetTeamByID(ctx, orgId, teamId); teamErr != nil { //nolint:staticcheck
-		log.Printf("[WARN] Cannot confirm that team %s has no access to repo %s: %s", teamIdString, repoName, teamErr)
-		return err
-	}
-	log.Printf("[INFO] Team %s has no access to repo %s, nothing to delete", teamIdString, repoName)
-	return nil
+	log.Printf("[INFO] Repo name has changed %s -> %s. "+
+		"Try deleting team repository again.",
+		repoName, newRepoName)
+	meta.(*Owner).teamGrants.disable(newRepoName)
+	_, err = client.Teams.RemoveTeamRepoByID(ctx, orgId, teamId, orgName, newRepoName) //nolint:staticcheck
+	return err
 }
