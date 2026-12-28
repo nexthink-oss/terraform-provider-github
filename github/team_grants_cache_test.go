@@ -689,18 +689,34 @@ func tgRenamedState() *terraform.InstanceState {
 	return state
 }
 
-func TestTeamRepositoryReadIgnoresTheListOfAReusedName(t *testing.T) {
-	s := newTGServer(t)
-	s.grants["old"] = []tgGrant{{1, "admin", "direct"}}
-	state, diags := resourceGithubTeamRepository().RefreshWithoutUpgrade(context.Background(), tgRenamedState(), s.owner())
-	if diags.HasError() {
-		t.Fatal(diags[0].Summary)
+func TestTeamRepositoryRefreshAndDeleteOfAReusedName(t *testing.T) {
+	for name, tc := range map[string]struct {
+		listed []tgGrant // teams of the renamed repository
+		want   string
+	}{
+		"from the list": {listed: []tgGrant{{1, "push", "direct"}}, want: "push"},
+		"single read":   {listed: []tgGrant{{1, "push", "organization"}}, want: "triage"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newTGServer(t)
+			s.grants["old"] = []tgGrant{{1, "admin", "direct"}}
+			s.grants["new"] = tc.listed
+			owner := s.owner()
+			state, diags := resourceGithubTeamRepository().RefreshWithoutUpgrade(context.Background(), tgRenamedState(), owner)
+			if diags.HasError() {
+				t.Fatal(diags[0].Summary)
+			}
+			if repo, permission := state.Attributes["repository"], state.Attributes["permission"]; repo != "new" || permission != tc.want {
+				t.Errorf("got permission %q on %q, want %s on new", permission, repo, tc.want)
+			}
+			if err := resourceGithubTeamRepositoryDelete(resourceGithubTeamRepository().Data(state), owner); err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Join(s.deletes, " "); got != "new" {
+				t.Errorf("got deletes on %q, want new", got)
+			}
+		})
 	}
-	// The single read answers for the repository in the ID and says so, which makes the mismatch visible in the plan.
-	if repo, permission := state.Attributes["repository"], state.Attributes["permission"]; repo != "old" || permission != "triage" {
-		t.Errorf("got permission %q on %q, want the single read: triage on old", permission, repo)
-	}
-	s.wantCounts(t, 0, 1)
 }
 
 func TestTeamRepositoryDeleteOfAReusedName(t *testing.T) {
@@ -731,20 +747,33 @@ func TestTeamRepositoryUpdateOfAReusedName(t *testing.T) {
 	}
 }
 
-// An error from create taints the grant, and the next apply would delete and create it again.
-func TestTeamRepositoryCreateSurvivesAFailedRead(t *testing.T) {
-	s := newTGServer(t)
-	s.single = http.StatusInternalServerError
-	d := resourceGithubTeamRepository().Data(nil)
-	for key, value := range map[string]string{"team_id": "1", "repository": "a", "permission": "push"} {
-		if err := d.Set(key, value); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := resourceGithubTeamRepositoryCreate(d, s.owner()); err != nil {
-		t.Fatalf("the grant was created: %s", err)
-	}
-	if d.Id() != "1:a" || d.Get("permission") != "push" {
-		t.Errorf("got ID %q and permission %q, want 1:a and push", d.Id(), d.Get("permission"))
+// The write was confirmed, so a read that fails or does not see the grant yet must not lose or taint it.
+func TestTeamRepositoryWriteSurvivesTheReadAfterIt(t *testing.T) {
+	r := resourceGithubTeamRepository()
+	for name, tc := range map[string]struct {
+		write   func(*schema.ResourceData, any) error
+		single  int
+		wantErr bool
+	}{
+		"create, read fails":      {write: resourceGithubTeamRepositoryCreate, single: http.StatusInternalServerError},
+		"create, not visible yet": {write: resourceGithubTeamRepositoryCreate, single: http.StatusNotFound},
+		// An error from update does not taint the grant.
+		"update, read fails":      {write: resourceGithubTeamRepositoryUpdate, single: http.StatusInternalServerError, wantErr: true},
+		"update, not visible yet": {write: resourceGithubTeamRepositoryUpdate, single: http.StatusNotFound},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newTGServer(t)
+			s.single = tc.single
+			d := r.Data(tgState(1, "a"))
+			if err := d.Set("permission", "push"); err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.write(d, s.owner()); (err != nil) != tc.wantErr {
+				t.Errorf("got error %v, want one: %v", err, tc.wantErr)
+			}
+			if d.Id() != "1:a" || d.Get("repository") != "a" || d.Get("permission") != "push" {
+				t.Errorf("got ID %q, %q on %q, want 1:a, push on a", d.Id(), d.Get("permission"), d.Get("repository"))
+			}
+		})
 	}
 }
