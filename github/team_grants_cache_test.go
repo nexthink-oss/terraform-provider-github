@@ -774,6 +774,32 @@ func TestTeamRepositoryWriteSurvivesTheReadAfterIt(t *testing.T) {
 			if d.Id() != "1:a" || d.Get("repository") != "a" || d.Get("permission") != "push" {
 				t.Errorf("got ID %q, %q on %q, want 1:a, push on a", d.Id(), d.Get("permission"), d.Get("repository"))
 			}
+			if got := d.Get("etag"); got != "" {
+				t.Errorf("got etag %q, want none: it belongs to the permission before the write", got)
+			}
 		})
+	}
+}
+
+// The permission changes from A to B with Terraform and back to A outside it, so GitHub sends the ETag of A again.
+func TestTeamRepositoryWriteDropsTheOldETag(t *testing.T) {
+	s := newTGServer(t)
+	owner := s.ownerWithTransport()
+	r := resourceGithubTeamRepository()
+	d := r.Data(tgState(1, "a"))
+	if err := d.Set("permission", "push"); err != nil {
+		t.Fatal(err)
+	}
+	s.single = http.StatusNotFound
+	if err := resourceGithubTeamRepositoryUpdate(d, owner); err != nil {
+		t.Fatal(err)
+	}
+	s.single = 0
+	state, diags := r.RefreshWithoutUpgrade(context.Background(), d.State(), owner)
+	if diags.HasError() {
+		t.Fatal(diags[0].Summary)
+	}
+	if got := state.Attributes["permission"]; got != "triage" {
+		t.Errorf("got permission %q, want triage, the one in GitHub", got)
 	}
 }

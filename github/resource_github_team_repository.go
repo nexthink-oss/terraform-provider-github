@@ -116,6 +116,10 @@ func resourceGithubTeamRepositoryRead(ctx context.Context, d *schema.ResourceDat
 // readTeamRepositoryAfterWrite reads a grant that GitHub has just confirmed. A 404 then means that it is not visible
 // yet, not that it is gone, so the grant stays in the state.
 func readTeamRepositoryAfterWrite(ctx context.Context, d *schema.ResourceData, meta any) error {
+	// The ETag belongs to the permission before the write. If this read fails, a later 304 would confirm the wrong value.
+	if err := d.Set("etag", ""); err != nil {
+		return err
+	}
 	id := d.Id()
 	err := readGithubTeamRepository(ctx, d, meta)
 	if d.Id() == "" {
