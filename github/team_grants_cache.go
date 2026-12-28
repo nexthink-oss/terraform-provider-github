@@ -18,6 +18,8 @@ import (
 // tried for every repository.
 const teamGrantsMaxFailures = 3
 
+var errRepositoryRenamed = errors.New("the repository was renamed")
+
 // teamGrantsCache holds the direct team grants of each repository, read with GET /repos/{owner}/{repo}/teams: one
 // request per repository instead of one per team and repository. It serves the refresh read of github_team_repository.
 //
@@ -29,12 +31,12 @@ const teamGrantsMaxFailures = 3
 type teamGrantsCache struct {
 	mu       sync.Mutex
 	repos    map[string]*repositoryTeamGrants
-	failures int // listings failed in a row
+	failures int // listings refused in a row, see isRepositorySpecific
 }
 
 type repositoryTeamGrants struct {
 	loaded   chan struct{}    // closed when the listing is over; byTeam is written before that
-	byTeam   map[int64]string // permission of each team with a direct grant, nil when the listing failed
+	byTeam   map[int64]string // see listTeamGrants, nil when the listing failed
 	disabled bool             // guarded by teamGrantsCache.mu
 }
 
@@ -112,7 +114,8 @@ func (c *teamGrantsCache) lookup(ctx context.Context, client *github.Client, own
 func (c *teamGrantsCache) load(ctx context.Context, client *github.Client, owner, repoName string, entry *repositoryTeamGrants) {
 	defer close(entry.loaded)
 
-	byTeam, err := listDirectTeamGrants(ctx, client, owner, repoName)
+	byTeam, err := listTeamGrants(ctx, client, owner, repoName)
+	skipped := err != nil && isRepositorySpecific(ctx, client, owner, repoName, err)
 	if ctx.Err() != nil {
 		return // cancelled: it says nothing about the endpoint
 	}
@@ -124,15 +127,38 @@ func (c *teamGrantsCache) load(ctx context.Context, client *github.Client, owner
 		c.failures = 0
 		return
 	}
-	c.failures++
 	log.Printf("[WARN] Listing the teams of %s/%s failed, reading its team grants one by one: %s", owner, repoName, err)
+	if skipped {
+		return
+	}
+	c.failures++
 	if c.failures == teamGrantsMaxFailures {
 		log.Printf("[WARN] Listing the teams of a repository failed %d times in a row, reading the remaining team grants one by one", c.failures)
 	}
 }
 
-// listDirectTeamGrants returns the permission of every team with a direct grant on the repository.
-func listDirectTeamGrants(ctx context.Context, client *github.Client, owner, repoName string) (map[int64]string, error) {
+// isRepositorySpecific reports whether a listing failed because of its repository, renamed or deleted, and so says
+// nothing about the others. GitHub answers 404 both for a missing repository and for a token that may not list the
+// teams, so a 404 needs a look at the repository.
+func isRepositorySpecific(ctx context.Context, client *github.Client, owner, repoName string, err error) bool {
+	if errors.Is(err, errRepositoryRenamed) {
+		return true
+	}
+	if !isNotFound(err) {
+		return false
+	}
+	_, _, err = client.Repositories.Get(ctx, owner, repoName)
+	return isNotFound(err)
+}
+
+func isNotFound(err error) bool {
+	var ghErr *github.ErrorResponse
+	return errors.As(err, &ghErr) && ghErr.Response.StatusCode == http.StatusNotFound
+}
+
+// listTeamGrants returns every team with access to the repository: the permission of a direct grant, or "" when the
+// team is listed with another source of access. Such a team may have a direct grant too.
+func listTeamGrants(ctx context.Context, client *github.Client, owner, repoName string) (map[int64]string, error) {
 	byTeam := make(map[int64]string)
 	for page := 1; page != 0; {
 		req, err := client.NewRequest(http.MethodGet, fmt.Sprintf("repos/%s/%s/teams?per_page=100&page=%d", url.PathEscape(owner), url.PathEscape(repoName), page), nil)
@@ -148,7 +174,7 @@ func listDirectTeamGrants(ctx context.Context, client *github.Client, owner, rep
 		}
 		// GitHub redirects the old name of a renamed repository, and only the single read reports the new one.
 		if resp.Request != nil && resp.Request.URL.Path != requested {
-			return nil, errors.New("the repository was renamed")
+			return nil, errRepositoryRenamed
 		}
 		for _, team := range teams {
 			switch team.AccessSource {
@@ -156,6 +182,10 @@ func listDirectTeamGrants(ctx context.Context, client *github.Client, owner, rep
 				byTeam[team.ID] = team.Permission
 			case "":
 				return nil, errors.New("the server does not report the access source of the teams")
+			default:
+				if _, listed := byTeam[team.ID]; !listed {
+					byTeam[team.ID] = ""
+				}
 			}
 		}
 		page = resp.NextPage

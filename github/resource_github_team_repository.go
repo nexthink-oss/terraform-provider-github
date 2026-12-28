@@ -6,7 +6,6 @@ import (
 	"log"
 	"net/http"
 	"strconv"
-	"strings"
 
 	"github.com/google/go-github/v81/github"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
@@ -132,7 +131,14 @@ func readGithubTeamRepository(ctx context.Context, d *schema.ResourceData, meta 
 	// An import has no team_id yet, so it takes the single read below, which fills in every attribute.
 	if d.Get("team_id") != "" {
 		if permission, ok := meta.(*Owner).teamGrants.lookup(ctx, client, orgName, repoName, teamId); ok {
-			return d.Set("permission", getPermission(permission))
+			permission = getPermission(permission)
+			if permission != d.Get("permission") {
+				// The ETag belongs to the old permission: a later 304 would confirm the wrong value.
+				if err = d.Set("etag", ""); err != nil {
+					return err
+				}
+			}
+			return d.Set("permission", permission)
 		}
 	}
 
@@ -240,34 +246,37 @@ func resourceGithubTeamRepositoryDelete(d *schema.ResourceData, meta any) error 
 
 	meta.(*Owner).teamGrants.disable(repoName)
 	_, err = client.Teams.RemoveTeamRepoByID(ctx, orgId, teamId, orgName, repoName) //nolint:staticcheck
-	var ghErr *github.ErrorResponse
-	if !errors.As(err, &ghErr) {
+	if !isNotFound(err) {
 		return err
 	}
 
-	switch {
-	case ghErr.Response.StatusCode == http.StatusForbidden && strings.Contains(strings.ToLower(ghErr.Message), "archived"):
-		log.Printf("[INFO] Skipping the removal of team %s from repo %s: the repository is archived", teamIdString, repoName)
-		return nil
-	case ghErr.Response.StatusCode == http.StatusNotFound:
-		log.Printf("[DEBUG] Failed to find team %s to delete for repo: %s.", teamIdString, repoName)
-		repo, resp, err := client.Repositories.Get(ctx, orgName, repoName)
-		if err != nil {
-			if resp != nil && resp.StatusCode == http.StatusNotFound {
-				return nil
-			}
+	// A 404 does not prove that the grant is gone: the repository may have been renamed, or the token may lack access.
+	// Forgetting a grant that still exists would leave the team with access that nobody manages.
+	repo, _, repoErr := client.Repositories.Get(ctx, orgName, repoName)
+	if repoErr != nil {
+		log.Printf("[WARN] Cannot confirm that team %s has no access to repo %s: %s", teamIdString, repoName, repoErr)
+		return err
+	}
+	if newRepoName := repo.GetName(); newRepoName != repoName {
+		log.Printf("[INFO] Repo name has changed %s -> %s. "+
+			"Try deleting team repository again.",
+			repoName, newRepoName)
+		repoName = newRepoName
+		meta.(*Owner).teamGrants.disable(repoName)
+		_, err = client.Teams.RemoveTeamRepoByID(ctx, orgId, teamId, orgName, repoName) //nolint:staticcheck
+		if !isNotFound(err) {
 			return err
 		}
-		newRepoName := repo.GetName()
-		if newRepoName != repoName {
-			log.Printf("[INFO] Repo name has changed %s -> %s. "+
-				"Try deleting team repository again.",
-				repoName, newRepoName)
-			_, err := client.Teams.RemoveTeamRepoByID(ctx, orgId, teamId, orgName, newRepoName) //nolint:staticcheck
-			return err
-		}
-		return nil
 	}
 
-	return err
+	grants, listErr := listTeamGrants(ctx, client, orgName, repoName)
+	if listErr != nil {
+		log.Printf("[WARN] Cannot confirm that team %s has no access to repo %s: %s", teamIdString, repoName, listErr)
+		return err
+	}
+	if _, listed := grants[teamId]; listed {
+		return err
+	}
+	log.Printf("[INFO] Team %s has no access to repo %s, nothing to delete", teamIdString, repoName)
+	return nil
 }

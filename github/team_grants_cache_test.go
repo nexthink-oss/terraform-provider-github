@@ -1,6 +1,7 @@
 package github
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -39,6 +40,7 @@ type tgServer struct {
 	repoStatus int // status of the repository endpoint, 200 when 0
 	deleteCode int
 	deleteMsg  string
+	deletable  string // repository whose grants can be deleted whatever deleteCode says
 	lists      map[string]int
 	singles    int
 	deletes    []string
@@ -72,6 +74,10 @@ func newTGServer(t *testing.T) *tgServer {
 		_ = json.NewEncoder(w).Encode(all[from:end])
 	})
 	mux.HandleFunc("GET /repos/org/{repo}", func(w http.ResponseWriter, r *http.Request) {
+		if to := s.renamed[r.PathValue("repo")]; to != "" {
+			http.Redirect(w, r, "/repos/org/"+to, http.StatusMovedPermanently)
+			return
+		}
 		if s.repoStatus != 0 {
 			http.Error(w, `{"message":"repository"}`, s.repoStatus)
 			return
@@ -86,7 +92,7 @@ func newTGServer(t *testing.T) *tgServer {
 			w.WriteHeader(http.StatusNoContent)
 		case http.MethodDelete:
 			s.deletes = append(s.deletes, r.PathValue("repo"))
-			if s.deleteCode != 0 {
+			if s.deleteCode != 0 && r.PathValue("repo") != s.deletable {
 				http.Error(w, fmt.Sprintf(`{"message":%q}`, s.deleteMsg), s.deleteCode)
 				return
 			}
@@ -270,6 +276,57 @@ func TestTeamGrantsKeepsListingAfterIsolatedFailures(t *testing.T) {
 	s.wantCounts(t, 10, 5)
 }
 
+// A renamed or deleted repository says nothing about the others, however many there are.
+func TestTeamGrantsKeepsListingAfterRepositorySpecificFailures(t *testing.T) {
+	for name, breakRepo := range map[string]func(*tgServer, string){
+		"renamed": func(s *tgServer, repo string) { s.renamed[repo] = "new" },
+		"deleted": func(s *tgServer, _ string) { s.listStatus, s.repoStatus = http.StatusNotFound, http.StatusNotFound },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newTGServer(t)
+			owner := s.owner()
+			for i := range 5 {
+				repo := fmt.Sprintf("r%d", i)
+				breakRepo(s, repo)
+				wantPermission(t, owner, 1, repo, "triage")
+			}
+			s.listStatus, s.repoStatus = 0, 0
+			s.grants["ok"] = []tgGrant{{1, "push", "direct"}}
+			wantPermission(t, owner, 1, "ok", "push")
+		})
+	}
+}
+
+// GitHub also answers 404 when the token may not list the teams of a repository that it can read.
+func TestTeamGrantsStopsListingWhenTheListIsHidden(t *testing.T) {
+	s := newTGServer(t)
+	s.listStatus = http.StatusNotFound
+	owner := s.owner()
+	for i := range 10 {
+		wantPermission(t, owner, 1, fmt.Sprintf("r%d", i), "triage")
+	}
+	s.wantCounts(t, 3, 10)
+}
+
+// The ETag belongs to the permission of the last single read. Kept with another permission, a later 304 would confirm
+// a value that GitHub never sent with it.
+func TestTeamGrantsClearsTheETagOfAChangedPermission(t *testing.T) {
+	for listed, wantETag := range map[string]string{"push": "", "state": "old"} {
+		t.Run(listed, func(t *testing.T) {
+			s := newTGServer(t)
+			s.grants["a"] = []tgGrant{{1, listed, "direct"}}
+			state, diags := resourceGithubTeamRepository().RefreshWithoutUpgrade(context.Background(), tgState(1, "a"), s.owner())
+			if diags.HasError() {
+				t.Fatal(diags[0].Summary)
+			}
+			if got := state.Attributes["etag"]; got != wantETag {
+				t.Errorf("got etag %q, want %q", got, wantETag)
+			}
+			s.wantCounts(t, 1, 0)
+		})
+	}
+}
+
 func TestTeamGrantsReaderStopsWaitingWithItsContext(t *testing.T) {
 	s := newTGServer(t)
 	s.listDelay = 2 * time.Second
@@ -348,23 +405,64 @@ func TestTeamRepositoryReadReportsErrors(t *testing.T) {
 	}
 }
 
+// A grant may leave the state only when GitHub confirms that it is gone.
 func TestTeamRepositoryDelete(t *testing.T) {
+	const notFound = "Not Found"
+	other := tgGrant{9, "push", "direct"}
 	for name, tc := range map[string]struct {
-		code    int
-		msg     string
-		repo    int
-		wantErr string
+		setup       func(*tgServer)
+		wantErr     string
+		wantDeletes string
 	}{
-		"deleted":               {},
-		"already gone":          {code: http.StatusNotFound, msg: "Not Found"},
-		"repository gone":       {code: http.StatusNotFound, msg: "Not Found", repo: http.StatusNotFound},
-		"repository unreadable": {code: http.StatusNotFound, msg: "Not Found", repo: http.StatusInternalServerError, wantErr: "repository"},
-		"archived":              {code: http.StatusForbidden, msg: "Repository was archived so is read-only."},
-		"refused":               {code: http.StatusForbidden, msg: "Must have admin rights", wantErr: "Must have admin rights"},
+		"deleted": {setup: func(*tgServer) {}},
+		"already gone": {setup: func(s *tgServer) {
+			s.deleteCode, s.deleteMsg = http.StatusNotFound, notFound
+			s.grants["a"] = []tgGrant{other}
+		}},
+		"still granted": {wantErr: notFound, setup: func(s *tgServer) {
+			s.deleteCode, s.deleteMsg = http.StatusNotFound, notFound
+			s.grants["a"] = []tgGrant{other, {1, "push", "direct"}}
+		}},
+		"listed with other access": {wantErr: notFound, setup: func(s *tgServer) {
+			s.deleteCode, s.deleteMsg = http.StatusNotFound, notFound
+			s.grants["a"] = []tgGrant{other, {1, "push", "organization"}}
+		}},
+		"list refused": {wantErr: notFound, setup: func(s *tgServer) {
+			s.deleteCode, s.deleteMsg = http.StatusNotFound, notFound
+			s.listStatus = http.StatusForbidden
+		}},
+		"repository not found": {wantErr: notFound, setup: func(s *tgServer) {
+			s.deleteCode, s.deleteMsg = http.StatusNotFound, notFound
+			s.repoStatus = http.StatusNotFound
+		}},
+		"repository unreadable": {wantErr: notFound, setup: func(s *tgServer) {
+			s.deleteCode, s.deleteMsg = http.StatusNotFound, notFound
+			s.repoStatus = http.StatusInternalServerError
+		}},
+		"renamed": {wantDeletes: "a new", setup: func(s *tgServer) {
+			s.deleteCode, s.deleteMsg = http.StatusNotFound, notFound
+			s.renamed["a"], s.deletable = "new", "new"
+		}},
+		"renamed and already gone": {wantDeletes: "a new", setup: func(s *tgServer) {
+			s.deleteCode, s.deleteMsg = http.StatusNotFound, notFound
+			s.renamed["a"] = "new"
+			s.grants["new"] = []tgGrant{other}
+		}},
+		"renamed and still granted": {wantErr: notFound, wantDeletes: "a new", setup: func(s *tgServer) {
+			s.deleteCode, s.deleteMsg = http.StatusNotFound, notFound
+			s.renamed["a"] = "new"
+			s.grants["new"] = []tgGrant{{1, "push", "direct"}}
+		}},
+		"archived": {wantErr: "archived", setup: func(s *tgServer) {
+			s.deleteCode, s.deleteMsg = http.StatusForbidden, "Repository was archived so is read-only."
+		}},
+		"refused": {wantErr: "Must have admin rights", setup: func(s *tgServer) {
+			s.deleteCode, s.deleteMsg = http.StatusForbidden, "Must have admin rights"
+		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := newTGServer(t)
-			s.deleteCode, s.deleteMsg, s.repoStatus = tc.code, tc.msg, tc.repo
+			tc.setup(s)
 			r := resourceGithubTeamRepository()
 			err := resourceGithubTeamRepositoryDelete(r.Data(tgState(1, "a")), s.owner())
 			if tc.wantErr == "" && err != nil {
@@ -372,6 +470,9 @@ func TestTeamRepositoryDelete(t *testing.T) {
 			}
 			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
 				t.Fatalf("got error %v, want one with %q", err, tc.wantErr)
+			}
+			if got, want := strings.Join(s.deletes, " "), cmp.Or(tc.wantDeletes, "a"); got != want {
+				t.Errorf("got deletes on %q, want %q", got, want)
 			}
 		})
 	}
