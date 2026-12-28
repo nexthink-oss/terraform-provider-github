@@ -3,6 +3,7 @@ package github
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"strconv"
@@ -88,7 +89,7 @@ func resourceGithubTeamRepositoryCreate(d *schema.ResourceData, meta any) error 
 	ctx := context.Background()
 
 	meta.(*Owner).teamGrants.disable(repoName)
-	_, err = client.Teams.AddTeamRepoByID(ctx, //nolint:staticcheck
+	resp, err := client.Teams.AddTeamRepoByID(ctx, //nolint:staticcheck
 		orgId,
 		teamId,
 		orgName,
@@ -97,8 +98,7 @@ func resourceGithubTeamRepositoryCreate(d *schema.ResourceData, meta any) error 
 			Permission: permission,
 		},
 	)
-
-	if err != nil {
+	if err = checkWritten(http.MethodPut, resp, err); err != nil {
 		return err
 	}
 
@@ -233,7 +233,7 @@ func resourceGithubTeamRepositoryUpdate(d *schema.ResourceData, meta any) error 
 
 	meta.(*Owner).teamGrants.disable(repoName)
 	// the go-github library's AddTeamRepo method uses the add/update endpoint from GitHub API
-	_, err = client.Teams.AddTeamRepoByID(ctx, //nolint:staticcheck
+	resp, err := client.Teams.AddTeamRepoByID(ctx, //nolint:staticcheck
 		orgId,
 		teamId,
 		orgName,
@@ -242,8 +242,7 @@ func resourceGithubTeamRepositoryUpdate(d *schema.ResourceData, meta any) error 
 			Permission: permission,
 		},
 	) //nolint:staticcheck
-
-	if err != nil {
+	if err = checkWritten(http.MethodPut, resp, err); err != nil {
 		return err
 	}
 	d.SetId(buildTwoPartID(teamIdString, repoName))
@@ -274,14 +273,15 @@ func resourceGithubTeamRepositoryDelete(d *schema.ResourceData, meta any) error 
 	ctx := context.WithValue(context.Background(), ctxId, d.Id())
 
 	meta.(*Owner).teamGrants.disable(repoName)
-	_, err = client.Teams.RemoveTeamRepoByID(ctx, orgId, teamId, orgName, repoName) //nolint:staticcheck
-	if !isNotFound(err) {
+	resp, err := client.Teams.RemoveTeamRepoByID(ctx, orgId, teamId, orgName, repoName) //nolint:staticcheck
+	err = checkWritten(http.MethodDelete, resp, err)
+	if !isNotFound(err) && !errors.Is(err, errWriteRedirected) {
 		return err
 	}
 
 	// A 404 does not prove that the grant is gone: the repository may have been renamed, even if another one has its name
 	// now, or the token may lack access. Forgetting a grant that still exists would leave the team with access that nobody
-	// manages, so the 404 is returned unless GitHub redirects to the new name and the grant is deleted there. A refresh
+	// manages, so the error is returned unless GitHub redirects to the new name and the grant is deleted there. A refresh
 	// removes from the state a grant that is really gone.
 	repo, _, repoErr := client.Repositories.Get(ctx, orgName, repoName)
 	if repoErr != nil {
@@ -296,6 +296,23 @@ func resourceGithubTeamRepositoryDelete(d *schema.ResourceData, meta any) error 
 		"Try deleting team repository again.",
 		repoName, newRepoName)
 	meta.(*Owner).teamGrants.disable(newRepoName)
-	_, err = client.Teams.RemoveTeamRepoByID(ctx, orgId, teamId, orgName, newRepoName) //nolint:staticcheck
-	return err
+	resp, err = client.Teams.RemoveTeamRepoByID(ctx, orgId, teamId, orgName, newRepoName) //nolint:staticcheck
+	return checkWritten(http.MethodDelete, resp, err)
+}
+
+var errWriteRedirected = errors.New("GitHub redirected the request and nothing was changed: the repository may have been renamed, refresh the state or update its name")
+
+// checkWritten returns the error of a write, or one of its own when the write did not happen: net/http follows a 301 or
+// a 302 with a GET, whose success says nothing about the write.
+func checkWritten(method string, resp *github.Response, err error) error {
+	if err != nil {
+		return err
+	}
+	if resp.Request != nil && resp.Request.Method != method {
+		return errWriteRedirected
+	}
+	if resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("unexpected answer to %s: %s", method, resp.Status)
+	}
+	return nil
 }

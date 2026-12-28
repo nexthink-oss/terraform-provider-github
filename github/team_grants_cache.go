@@ -147,7 +147,10 @@ func isListRefused(ctx context.Context, client *github.Client, owner, repoName s
 		return false
 	}
 	if isNotFound(err) {
-		if _, _, err = client.Repositories.Get(ctx, owner, repoName); isNotFound(err) {
+		var repo *github.Repository
+		repo, _, err = client.Repositories.Get(ctx, owner, repoName)
+		renamed := err == nil && !strings.EqualFold(repo.GetName(), repoName)
+		if renamed || isNotFound(err) {
 			return false
 		}
 	}

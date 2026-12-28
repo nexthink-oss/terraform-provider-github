@@ -72,6 +72,7 @@ type tgServer struct {
 	renamed    map[string]string
 	single     int // status of the single endpoint, 200 when 0
 	repoStatus int // status of the repository endpoint, 200 when 0
+	redirect   int // status that redirects the writes on a renamed repository, none when 0
 	deleteCode int
 	deleteMsg  string
 	deletable  string // repository whose grants can be deleted whatever deleteCode says
@@ -113,12 +114,12 @@ func newTGServer(t *testing.T) *tgServer {
 			http.Error(w, `{"message":"the list has no ETag in the state"}`, http.StatusBadRequest)
 			return
 		}
-		if to != "" {
-			http.Redirect(w, r, "/repos/org/"+to+"/teams", http.StatusMovedPermanently)
-			return
-		}
 		if status != 0 {
 			http.Error(w, `{"message":"refused"}`, status)
+			return
+		}
+		if to != "" {
+			http.Redirect(w, r, "/repos/org/"+to+"/teams", http.StatusMovedPermanently)
 			return
 		}
 		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
@@ -146,6 +147,10 @@ func newTGServer(t *testing.T) *tgServer {
 	mux.HandleFunc("/organizations/1/team/{team}/repos/org/{repo}", func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		if to := s.renamed[r.PathValue("repo")]; to != "" && s.redirect != 0 && r.Method != http.MethodGet {
+			http.Redirect(w, r, "/organizations/1/team/"+r.PathValue("team")+"/repos/org/"+to, s.redirect)
+			return
+		}
 		switch r.Method {
 		case http.MethodPut:
 			s.puts = append(s.puts, r.PathValue("repo"))
@@ -355,6 +360,9 @@ func TestTeamGrantsKeepsListingAfterIsolatedFailures(t *testing.T) {
 func TestTeamGrantsKeepsListingAfterRepositorySpecificFailures(t *testing.T) {
 	for name, breakRepo := range map[string]func(*tgServer, string){
 		"renamed": func(s *tgServer, repo string) { s.renamed[repo] = "new" },
+		"renamed, list not found": func(s *tgServer, repo string) {
+			s.renamed[repo], s.listStatus = "new", http.StatusNotFound
+		},
 		"deleted": func(s *tgServer, _ string) { s.listStatus, s.repoStatus = http.StatusNotFound, http.StatusNotFound },
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -797,4 +805,58 @@ func TestTeamRepositoryChangeOfCaseIsNotAReplacement(t *testing.T) {
 			}
 		})
 	}
+}
+
+// net/http follows a 301 or a 302 with a GET, so a successful answer does not mean that anything was written.
+func TestTeamRepositoryWritesOnARedirect(t *testing.T) {
+	r := resourceGithubTeamRepository()
+	for _, status := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusTemporaryRedirect} {
+		keepsMethod := status == http.StatusTemporaryRedirect
+		newServer := func(t *testing.T) *tgServer {
+			s := newTGServer(t)
+			s.renamed["a"], s.redirect = "new", status
+			return s
+		}
+		t.Run(fmt.Sprintf("delete %d", status), func(t *testing.T) {
+			s := newServer(t)
+			if err := resourceGithubTeamRepositoryDelete(r.Data(tgState(1, "a")), s.owner()); err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Join(s.deletes, " "); got != "new" {
+				t.Errorf("got deletes on %q, want new", got)
+			}
+		})
+		t.Run(fmt.Sprintf("refused delete %d", status), func(t *testing.T) {
+			s := newServer(t)
+			s.deleteCode, s.deleteMsg = http.StatusForbidden, "refused"
+			if err := resourceGithubTeamRepositoryDelete(r.Data(tgState(1, "a")), s.owner()); err == nil {
+				t.Error("the grant still exists, so the delete must fail")
+			}
+		})
+		for name, write := range map[string]func(*schema.ResourceData, any) error{
+			"create": resourceGithubTeamRepositoryCreate, "update": resourceGithubTeamRepositoryUpdate,
+		} {
+			t.Run(fmt.Sprintf("%s %d", name, status), func(t *testing.T) {
+				s := newServer(t)
+				err := write(r.Data(tgState(1, "a")), s.owner())
+				if written := len(s.puts) == 1; written != keepsMethod || (err == nil) != written {
+					t.Errorf("got error %v with writes on %v", err, s.puts)
+				}
+			})
+		}
+	}
+	t.Run("delete redirected to the same name", func(t *testing.T) {
+		mux := http.NewServeMux()
+		mux.HandleFunc("DELETE /organizations/1/team/1/repos/org/a", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/elsewhere", http.StatusFound)
+		})
+		mux.HandleFunc("GET /elsewhere", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, `{}`) })
+		mux.HandleFunc("GET /repos/org/a", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, `{"name":"a"}`) })
+		server := httptest.NewServer(mux)
+		defer server.Close()
+		owner := (&tgServer{Server: server}).owner()
+		if err := resourceGithubTeamRepositoryDelete(r.Data(tgState(1, "a")), owner); err == nil {
+			t.Error("nothing was deleted, so the delete must fail")
+		}
+	})
 }
