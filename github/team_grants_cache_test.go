@@ -140,6 +140,9 @@ func newTGServer(t *testing.T) *tgServer {
 		}
 		fmt.Fprintf(w, `{"name":%q}`, r.PathValue("repo"))
 	})
+	mux.HandleFunc("GET /organizations/1/team/{team}", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"id":%s}`, r.PathValue("team"))
+	})
 	mux.HandleFunc("/organizations/1/team/{team}/repos/org/{repo}", func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -589,7 +592,8 @@ func TestTeamRepositoryDelete(t *testing.T) {
 		wantDeletes string
 	}{
 		"deleted": {setup: func(*tgServer) {}},
-		// The name may belong to another repository now, so not even a list without the team proves that the grant is gone.
+		// The name may belong to another repository now, so not even a visible team that is missing from the list proves
+		// that the grant is gone.
 		"not found": {wantErr: notFound, setup: func(s *tgServer) {
 			s.deleteCode, s.deleteMsg = http.StatusNotFound, notFound
 			s.grants["a"] = []tgGrant{{9, "push", "direct"}}
