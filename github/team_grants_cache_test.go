@@ -40,6 +40,7 @@ type tgServer struct {
 	renamed    map[string]string
 	single     int // status of the single endpoint, 200 when 0
 	repoStatus int // status of the repository endpoint, 200 when 0
+	teamStatus int // status of the team endpoint, 200 when 0
 	deleteCode int
 	deleteMsg  string
 	deletable  string // repository whose grants can be deleted whatever deleteCode says
@@ -98,6 +99,13 @@ func newTGServer(t *testing.T) *tgServer {
 			return
 		}
 		fmt.Fprintf(w, `{"name":%q}`, r.PathValue("repo"))
+	})
+	mux.HandleFunc("GET /organizations/1/team/{team}", func(w http.ResponseWriter, r *http.Request) {
+		if s.teamStatus != 0 {
+			http.Error(w, `{"message":"team"}`, s.teamStatus)
+			return
+		}
+		fmt.Fprintf(w, `{"id":%s}`, r.PathValue("team"))
 	})
 	mux.HandleFunc("/organizations/1/team/{team}/repos/org/{repo}", func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
@@ -530,6 +538,17 @@ func TestTeamRepositoryDelete(t *testing.T) {
 		"already gone": {setup: func(s *tgServer) {
 			s.deleteCode, s.deleteMsg = http.StatusNotFound, notFound
 			s.grants["a"] = []tgGrant{other}
+		}},
+		// GitHub lists only the teams that the token can see: a secret team may be missing and still have access.
+		"team not visible": {wantErr: notFound, setup: func(s *tgServer) {
+			s.deleteCode, s.deleteMsg = http.StatusNotFound, notFound
+			s.grants["a"] = []tgGrant{other}
+			s.teamStatus = http.StatusNotFound
+		}},
+		"team unreadable": {wantErr: notFound, setup: func(s *tgServer) {
+			s.deleteCode, s.deleteMsg = http.StatusNotFound, notFound
+			s.grants["a"] = []tgGrant{other}
+			s.teamStatus = http.StatusInternalServerError
 		}},
 		"still granted": {wantErr: notFound, setup: func(s *tgServer) {
 			s.deleteCode, s.deleteMsg = http.StatusNotFound, notFound

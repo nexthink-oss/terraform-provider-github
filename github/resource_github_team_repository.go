@@ -278,6 +278,11 @@ func resourceGithubTeamRepositoryDelete(d *schema.ResourceData, meta any) error 
 	if _, listed := grants[teamId]; listed {
 		return err
 	}
+	// GitHub lists only the teams that the token can see, so a secret team may be missing and still have access.
+	if _, _, teamErr := client.Teams.GetTeamByID(ctx, orgId, teamId); teamErr != nil { //nolint:staticcheck
+		log.Printf("[WARN] Cannot confirm that team %s has no access to repo %s: %s", teamIdString, repoName, teamErr)
+		return err
+	}
 	log.Printf("[INFO] Team %s has no access to repo %s, nothing to delete", teamIdString, repoName)
 	return nil
 }
