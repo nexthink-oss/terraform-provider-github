@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
@@ -106,11 +107,11 @@ func (rlt *RateLimitTransport) RoundTrip(req *http.Request) (*http.Response, err
 		return rlt.RoundTrip(req)
 	}
 
-	if rlErr, ok := ghErr.(*github.RateLimitError); ok {
+	if reset, ok := primaryRateLimitReset(resp, ghErr); ok {
 		rlt.nextRequestDelay = 0
-		retryAfter := time.Until(rlErr.Rate.Reset.Time)
-		log.Printf("[DEBUG] Rate limit %d reached, sleeping for %s (until %s) before retrying",
-			rlErr.Rate.Limit, retryAfter, time.Now().Add(retryAfter))
+		retryAfter := time.Until(reset)
+		log.Printf("[DEBUG] Rate limit %s reached, sleeping for %s (until %s) before retrying",
+			resp.Header.Get("X-RateLimit-Limit"), retryAfter, reset)
 		err := sleepCtx(req.Context(), retryAfter)
 		rlt.smartLock(false)
 		if err != nil {
@@ -122,6 +123,22 @@ func (rlt *RateLimitTransport) RoundTrip(req *http.Request) (*http.Response, err
 	rlt.smartLock(false)
 
 	return resp, nil
+}
+
+// primaryRateLimitReset returns when the primary rate limit resets, if that limit is why GitHub refused the request.
+// GitHub answers with a 403 or a 429, and go-github only makes a RateLimitError of the 403.
+func primaryRateLimitReset(resp *http.Response, ghErr error) (time.Time, bool) {
+	if rlErr, ok := ghErr.(*github.RateLimitError); ok {
+		return rlErr.Rate.Reset.Time, true
+	}
+	if resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("X-RateLimit-Remaining") != "0" {
+		return time.Time{}, false
+	}
+	reset, err := strconv.ParseInt(resp.Header.Get("X-RateLimit-Reset"), 10, 64)
+	if err != nil || reset <= 0 {
+		return time.Time{}, false
+	}
+	return time.Unix(reset, 0), true
 }
 
 // smartLock wraps the mutex locking system and performs its operation via a boolean input for locking and unlocking.
