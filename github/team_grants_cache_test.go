@@ -79,6 +79,7 @@ type tgServer struct {
 	lists      map[string]int
 	singles    int
 	deletes    []string
+	puts       []string
 }
 
 func newTGServer(t *testing.T) *tgServer {
@@ -152,6 +153,7 @@ func newTGServer(t *testing.T) *tgServer {
 		defer s.mu.Unlock()
 		switch r.Method {
 		case http.MethodPut:
+			s.puts = append(s.puts, r.PathValue("repo"))
 			w.WriteHeader(http.StatusNoContent)
 		case http.MethodDelete:
 			s.deletes = append(s.deletes, r.PathValue("repo"))
@@ -369,6 +371,28 @@ func TestTeamGrantsKeepsListingAfterRepositorySpecificFailures(t *testing.T) {
 				wantPermission(t, owner, 1, repo, "triage")
 			}
 			s.listStatus, s.repoStatus = 0, 0
+			s.grants["ok"] = []tgGrant{{1, "push", "direct"}}
+			wantPermission(t, owner, 1, "ok", "push")
+		})
+	}
+}
+
+// An outage or an exhausted rate limit passes. Listings run in parallel, so one moment can fail several of them.
+func TestTeamGrantsKeepsListingAfterTemporaryFailures(t *testing.T) {
+	for name, fail := range map[string]func(*tgServer){
+		"server error": func(s *tgServer) { s.listStatus = http.StatusBadGateway },
+		"too many":     func(s *tgServer) { s.listStatus = http.StatusTooManyRequests },
+		"rate limit":   func(s *tgServer) { s.limited = 5 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newTGServer(t)
+			owner := s.owner()
+			owner.v3client.DisableRateLimitCheck = true // so that every request reaches the server
+			fail(s)
+			for i := range 5 {
+				wantPermission(t, owner, 1, fmt.Sprintf("r%d", i), "triage")
+			}
+			s.listStatus, s.limited = 0, 0
 			s.grants["ok"] = []tgGrant{{1, "push", "direct"}}
 			wantPermission(t, owner, 1, "ok", "push")
 		})
@@ -655,4 +679,72 @@ func TestTeamRepositoryDelete(t *testing.T) {
 			t.Error("a connection error must be returned")
 		}
 	})
+}
+
+// tgRenamedState is a grant of a repository renamed from old to new: the ID keeps the old name. The tests below give
+// the old name to another repository.
+func tgRenamedState() *terraform.InstanceState {
+	state := tgState(1, "old")
+	state.Attributes["repository"] = "new"
+	return state
+}
+
+func TestTeamRepositoryReadIgnoresTheListOfAReusedName(t *testing.T) {
+	s := newTGServer(t)
+	s.grants["old"] = []tgGrant{{1, "admin", "direct"}}
+	state, diags := resourceGithubTeamRepository().RefreshWithoutUpgrade(context.Background(), tgRenamedState(), s.owner())
+	if diags.HasError() {
+		t.Fatal(diags[0].Summary)
+	}
+	// The single read answers for the repository in the ID and says so, which makes the mismatch visible in the plan.
+	if repo, permission := state.Attributes["repository"], state.Attributes["permission"]; repo != "old" || permission != "triage" {
+		t.Errorf("got permission %q on %q, want the single read: triage on old", permission, repo)
+	}
+	s.wantCounts(t, 0, 1)
+}
+
+func TestTeamRepositoryDeleteOfAReusedName(t *testing.T) {
+	s := newTGServer(t)
+	s.deleteCode, s.deleteMsg = http.StatusNotFound, "Not Found"
+	s.grants["old"] = []tgGrant{{9, "push", "direct"}}
+	s.grants["new"] = []tgGrant{{1, "push", "direct"}}
+	err := resourceGithubTeamRepositoryDelete(resourceGithubTeamRepository().Data(tgRenamedState()), s.owner())
+	if err == nil {
+		t.Error("the grant still exists in the renamed repository, so the 404 must be returned")
+	}
+	if got := strings.Join(s.deletes, " "); got != "new" {
+		t.Errorf("got deletes on %q, want new", got)
+	}
+}
+
+func TestTeamRepositoryUpdateOfAReusedName(t *testing.T) {
+	s := newTGServer(t)
+	d := resourceGithubTeamRepository().Data(tgRenamedState())
+	if err := resourceGithubTeamRepositoryUpdate(d, s.owner()); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(s.puts, " "); got != "new" {
+		t.Errorf("got updates on %q, want new", got)
+	}
+	if d.Id() != "1:new" {
+		t.Errorf("got ID %q, want 1:new", d.Id())
+	}
+}
+
+// An error from create taints the grant, and the next apply would delete and create it again.
+func TestTeamRepositoryCreateSurvivesAFailedRead(t *testing.T) {
+	s := newTGServer(t)
+	s.single = http.StatusInternalServerError
+	d := resourceGithubTeamRepository().Data(nil)
+	for key, value := range map[string]string{"team_id": "1", "repository": "a", "permission": "push"} {
+		if err := d.Set(key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := resourceGithubTeamRepositoryCreate(d, s.owner()); err != nil {
+		t.Fatalf("the grant was created: %s", err)
+	}
+	if d.Id() != "1:a" || d.Get("permission") != "push" {
+		t.Errorf("got ID %q and permission %q, want 1:a and push", d.Id(), d.Get("permission"))
+	}
 }

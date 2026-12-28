@@ -31,7 +31,7 @@ var errRepositoryRenamed = errors.New("the repository was renamed")
 type teamGrantsCache struct {
 	mu       sync.Mutex
 	repos    map[string]*repositoryTeamGrants
-	failures int // listings refused in a row, see isRepositorySpecific
+	failures int // listings refused in a row, see isListRefused
 }
 
 type repositoryTeamGrants struct {
@@ -115,7 +115,7 @@ func (c *teamGrantsCache) load(ctx context.Context, client *github.Client, owner
 	defer close(entry.loaded)
 
 	byTeam, err := listTeamGrants(ctx, client, owner, repoName)
-	skipped := err != nil && isRepositorySpecific(ctx, client, owner, repoName, err)
+	refused := err != nil && isListRefused(ctx, client, owner, repoName, err)
 	if ctx.Err() != nil {
 		return // cancelled: it says nothing about the endpoint
 	}
@@ -128,7 +128,7 @@ func (c *teamGrantsCache) load(ctx context.Context, client *github.Client, owner
 		return
 	}
 	log.Printf("[WARN] Listing the teams of %s/%s failed, reading its team grants one by one: %s", owner, repoName, err)
-	if skipped {
+	if !refused {
 		return
 	}
 	c.failures++
@@ -137,18 +137,21 @@ func (c *teamGrantsCache) load(ctx context.Context, client *github.Client, owner
 	}
 }
 
-// isRepositorySpecific reports whether a listing failed because of its repository, renamed or deleted, and so says
-// nothing about the others. GitHub answers 404 both for a missing repository and for a token that may not list the
-// teams, so a 404 needs a look at the repository.
-func isRepositorySpecific(ctx context.Context, client *github.Client, owner, repoName string, err error) bool {
+// isListRefused reports whether a failed listing suggests that the others will fail too. A renamed or deleted
+// repository says nothing about them, and an outage or an exhausted rate limit passes.
+//
+// GitHub answers 404 both for a missing repository and for a token that may not list the teams, so a 404 needs a look
+// at the repository.
+func isListRefused(ctx context.Context, client *github.Client, owner, repoName string, err error) bool {
 	if errors.Is(err, errRepositoryRenamed) {
-		return true
-	}
-	if !isNotFound(err) {
 		return false
 	}
-	_, _, err = client.Repositories.Get(ctx, owner, repoName)
-	return isNotFound(err)
+	if isNotFound(err) {
+		if _, _, err = client.Repositories.Get(ctx, owner, repoName); isNotFound(err) {
+			return false
+		}
+	}
+	return !isTransientListError(ctx, err) && !isRateLimitError(err)
 }
 
 func isNotFound(err error) bool {

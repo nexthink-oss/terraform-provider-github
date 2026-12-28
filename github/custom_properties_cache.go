@@ -191,13 +191,7 @@ func isTransientListError(ctx context.Context, err error) bool {
 	if ctx.Err() != nil {
 		return false
 	}
-	var primary *github_primary_ratelimit.RateLimitReachedError
-	if errors.As(err, &primary) {
-		return false
-	}
-	var rateLimit *github.RateLimitError
-	var abuse *github.AbuseRateLimitError
-	if errors.As(err, &rateLimit) || errors.As(err, &abuse) {
+	if isRateLimitError(err) {
 		return false
 	}
 	var apiErr *github.ErrorResponse
@@ -207,6 +201,14 @@ func isTransientListError(ctx context.Context, err error) bool {
 	var transportErr *url.Error
 	var netErr net.Error
 	return errors.As(err, &transportErr) || errors.As(err, &netErr) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)
+}
+
+// isRateLimitError reports whether GitHub, go-github or the rate limiter refused a request because of a rate limit.
+func isRateLimitError(err error) bool {
+	var primary *github_primary_ratelimit.RateLimitReachedError
+	var rateLimit *github.RateLimitError
+	var abuse *github.AbuseRateLimitError
+	return errors.As(err, &primary) || errors.As(err, &rateLimit) || errors.As(err, &abuse)
 }
 
 // customPropertiesPermissionHint points at the likely cause when the listing is refused or not found, which is the

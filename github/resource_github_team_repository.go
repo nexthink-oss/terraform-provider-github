@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/google/go-github/v81/github"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
@@ -102,7 +103,11 @@ func resourceGithubTeamRepositoryCreate(d *schema.ResourceData, meta any) error 
 
 	d.SetId(buildTwoPartID(strconv.FormatInt(teamId, 10), repoName))
 
-	return readGithubTeamRepository(ctx, d, meta)
+	// The grant exists. An error would taint it, and the next apply would delete and create it again.
+	if err = readGithubTeamRepository(ctx, d, meta); err != nil {
+		log.Printf("[WARN] Created team repository association %s but could not read it back, the next refresh will: %s", d.Id(), err)
+	}
+	return nil
 }
 
 func resourceGithubTeamRepositoryRead(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
@@ -129,8 +134,10 @@ func readGithubTeamRepository(ctx context.Context, d *schema.ResourceData, meta 
 	orgName := meta.(*Owner).name
 	ctx = context.WithValue(ctx, ctxId, d.Id())
 
-	// An import has no team_id yet, so it takes the single read below, which fills in every attribute.
-	if d.Get("team_id") != "" {
+	// The ID keeps the old name of a renamed repository, and another one may use that name now. The list gives only the
+	// permission, so it must be the list of the repository in the state. An import has none yet: the single read below
+	// fills in every attribute.
+	if strings.EqualFold(repoName, d.Get("repository").(string)) {
 		if permission, ok := meta.(*Owner).teamGrants.lookup(ctx, client, orgName, repoName, teamId); ok {
 			permission = getPermission(permission)
 			if permission != d.Get("permission") {
@@ -193,7 +200,7 @@ func resourceGithubTeamRepositoryUpdate(d *schema.ResourceData, meta any) error 
 	client := meta.(*Owner).v3client
 	orgId := meta.(*Owner).id
 
-	teamIdString, repoName, err := parseTwoPartID(d.Id(), "team_id", "repository")
+	teamIdString, _, err := parseTwoPartID(d.Id(), "team_id", "repository")
 	if err != nil {
 		return err
 	}
@@ -202,6 +209,8 @@ func resourceGithubTeamRepositoryUpdate(d *schema.ResourceData, meta any) error 
 		return unconvertibleIdErr(teamIdString, err)
 	}
 	orgName := meta.(*Owner).name
+	// Not the name in the ID, which is the old one after a rename and may belong to another repository now.
+	repoName := d.Get("repository").(string)
 	permission := d.Get("permission").(string)
 	ctx := context.WithValue(context.Background(), ctxId, d.Id())
 
@@ -234,7 +243,7 @@ func resourceGithubTeamRepositoryDelete(d *schema.ResourceData, meta any) error 
 	client := meta.(*Owner).v3client
 	orgId := meta.(*Owner).id
 
-	teamIdString, repoName, err := parseTwoPartID(d.Id(), "team_id", "repository")
+	teamIdString, _, err := parseTwoPartID(d.Id(), "team_id", "repository")
 	if err != nil {
 		return err
 	}
@@ -243,6 +252,8 @@ func resourceGithubTeamRepositoryDelete(d *schema.ResourceData, meta any) error 
 		return unconvertibleIdErr(teamIdString, err)
 	}
 	orgName := meta.(*Owner).name
+	// Not the name in the ID, which is the old one after a rename and may belong to another repository now.
+	repoName := d.Get("repository").(string)
 	ctx := context.WithValue(context.Background(), ctxId, d.Id())
 
 	meta.(*Owner).teamGrants.disable(repoName)
