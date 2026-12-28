@@ -89,6 +89,16 @@ func resourceGithubTeamRepositoryCreate(d *schema.ResourceData, meta any) error 
 	permission := d.Get("permission").(string)
 	ctx := context.Background()
 
+	// GitHub may lead a write on the old name of a renamed repository to the new one, which can be the grant of another
+	// instance.
+	name, err := currentRepositoryName(ctx, client, orgName, repoName)
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(name, repoName) {
+		return fmt.Errorf("the repository %s is now called %s, so team %s was not added to it: use the new name", repoName, name, givenTeamId)
+	}
+
 	meta.(*Owner).teamGrants.disable(repoName)
 	resp, err := client.Teams.AddTeamRepoByID(ctx, //nolint:staticcheck
 		orgId,
@@ -247,7 +257,6 @@ func resourceGithubTeamRepositoryUpdate(d *schema.ResourceData, meta any) error 
 	if err = checkWritten(http.MethodPut, resp, err); err != nil {
 		return err
 	}
-	d.SetId(buildTwoPartID(teamIdString, repoName))
 
 	return readTeamRepositoryAfterWrite(ctx, d, meta)
 }
@@ -274,15 +283,19 @@ func resourceGithubTeamRepositoryDelete(d *schema.ResourceData, meta any) error 
 	repoName := d.Get("repository").(string)
 	ctx := context.WithValue(context.Background(), ctxId, d.Id())
 
-	// Look at the name that the repository has now. After a rename GitHub may lead a delete on the old name to the new
-	// one, which can be the grant of another instance.
-	repo, _, err := client.Repositories.Get(ctx, orgName, repoName)
-	if err != nil {
-		return fmt.Errorf("reading the repository %s before removing team %s from it: %w", repoName, teamIdString, err)
+	// In a replacement with create_before_destroy the new instance has this same grant, so it must stay. Only this run
+	// knows that. The first check needs no request that could fail and leave the delete for a later run.
+	grants := meta.(*Owner).teamGrants
+	if grants.isCreated(repoName, teamId) {
+		log.Printf("[INFO] Keeping the access of team %s to repo %s, which was granted in this run", teamIdString, repoName)
+		return nil
 	}
-	name := repo.GetName()
-	if meta.(*Owner).teamGrants.isCreated(name, teamId) {
-		// A replacement with create_before_destroy: the new instance has this same grant.
+	// After a rename GitHub may lead a delete on the old name to the new one.
+	name, err := currentRepositoryName(ctx, client, orgName, repoName)
+	if err != nil {
+		return err
+	}
+	if grants.isCreated(name, teamId) {
 		log.Printf("[INFO] Keeping the access of team %s to repo %s, which was granted in this run", teamIdString, name)
 		return nil
 	}
@@ -296,6 +309,15 @@ func resourceGithubTeamRepositoryDelete(d *schema.ResourceData, meta any) error 
 	meta.(*Owner).teamGrants.disable(repoName)
 	resp, err := client.Teams.RemoveTeamRepoByID(ctx, orgId, teamId, orgName, repoName) //nolint:staticcheck
 	return checkWritten(http.MethodDelete, resp, err)
+}
+
+// currentRepositoryName returns the name that a repository has now: GitHub redirects the old name of a renamed one.
+func currentRepositoryName(ctx context.Context, client *github.Client, owner, repoName string) (string, error) {
+	repo, _, err := client.Repositories.Get(ctx, owner, repoName)
+	if err != nil {
+		return "", fmt.Errorf("reading the repository %s before changing its teams: %w", repoName, err)
+	}
+	return repo.GetName(), nil
 }
 
 var errWriteRedirected = errors.New("GitHub redirected the request and nothing was changed: the repository may have been renamed, refresh the state or update its name")

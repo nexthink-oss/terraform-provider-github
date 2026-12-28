@@ -705,8 +705,9 @@ func TestTeamRepositoryUpdateOfAReusedName(t *testing.T) {
 	if got := strings.Join(s.puts, " "); got != "new" {
 		t.Errorf("got updates on %q, want new", got)
 	}
-	if d.Id() != "1:new" {
-		t.Errorf("got ID %q, want 1:new", d.Id())
+	// The plan of an update shows the ID as it is, and other resources may depend on it.
+	if d.Id() != "1:old" {
+		t.Errorf("got ID %q, want 1:old", d.Id())
 	}
 }
 
@@ -816,17 +817,26 @@ func TestTeamRepositoryWritesOnARedirect(t *testing.T) {
 				t.Errorf("got deletes on %v, want none", s.deletes)
 			}
 		})
-		for name, write := range map[string]func(*schema.ResourceData, any) error{
-			"create": resourceGithubTeamRepositoryCreate, "update": resourceGithubTeamRepositoryUpdate,
-		} {
-			t.Run(fmt.Sprintf("%s %d", name, status), func(t *testing.T) {
-				s := newServer(t)
-				err := write(r.Data(tgState(1, "a")), s.owner())
-				if written := len(s.puts) == 1; written != keepsMethod || (err == nil) != written {
-					t.Errorf("got error %v with writes on %v", err, s.puts)
-				}
-			})
-		}
+		// A create through the old name could write the grant of another instance without knowing it.
+		t.Run(fmt.Sprintf("create %d", status), func(t *testing.T) {
+			s := newServer(t)
+			d := r.Data(tgState(1, "a"))
+			d.SetId("")
+			err := resourceGithubTeamRepositoryCreate(d, s.owner())
+			if err == nil || !strings.Contains(err.Error(), "new") {
+				t.Errorf("got error %v, want one with the new name", err)
+			}
+			if len(s.puts) != 0 || d.Id() != "" {
+				t.Errorf("got writes on %v and ID %q, want none", s.puts, d.Id())
+			}
+		})
+		t.Run(fmt.Sprintf("update %d", status), func(t *testing.T) {
+			s := newServer(t)
+			err := resourceGithubTeamRepositoryUpdate(r.Data(tgState(1, "a")), s.owner())
+			if written := len(s.puts) == 1; written != keepsMethod || (err == nil) != written {
+				t.Errorf("got error %v with writes on %v", err, s.puts)
+			}
+		})
 	}
 	t.Run("delete redirected to the same name", func(t *testing.T) {
 		mux := http.NewServeMux()
@@ -877,6 +887,8 @@ func TestTeamRepositoryCreateBeforeDestroy(t *testing.T) {
 		if err := resourceGithubTeamRepositoryCreate(r.Data(tgState(1, "MyRepo")), owner); err != nil {
 			t.Fatal(err)
 		}
+		// The delete must not depend on another request: if it failed, a later run could no longer tell the two apart.
+		s.repoStatus = http.StatusInternalServerError
 		if err := resourceGithubTeamRepositoryDelete(r.Data(tgState(1, "myrepo")), owner); err != nil {
 			t.Fatal(err)
 		}
@@ -884,4 +896,15 @@ func TestTeamRepositoryCreateBeforeDestroy(t *testing.T) {
 			t.Errorf("got deletes on %v, want none", s.deletes)
 		}
 	})
+}
+
+func TestTeamRepositoryCreateNeedsTheRepository(t *testing.T) {
+	s := newTGServer(t)
+	s.repoStatus = http.StatusNotFound
+	if err := resourceGithubTeamRepositoryCreate(resourceGithubTeamRepository().Data(tgState(1, "a")), s.owner()); err == nil {
+		t.Error("the repository cannot be read, so the create must fail")
+	}
+	if len(s.puts) != 0 {
+		t.Errorf("got writes on %v, want none", s.puts)
+	}
 }
