@@ -26,6 +26,37 @@ type tgGrant struct {
 	Source     string `json:"access_source,omitempty"`
 }
 
+// tgHold lets a test act while a listing is in flight, without guessing how long that takes.
+type tgHold struct {
+	arrived chan struct{} // receives one value per listing that reached the server
+	release func()
+	done    chan struct{}
+}
+
+// holdListings makes the server hold its listings until release is called.
+func (s *tgServer) holdListings(t *testing.T) *tgHold {
+	t.Helper()
+	done := make(chan struct{})
+	h := &tgHold{arrived: make(chan struct{}, 10), done: done, release: sync.OnceFunc(func() { close(done) })}
+	t.Cleanup(h.release)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.hold = h
+	return h
+}
+
+// tgWait returns the next value of ch, or fails the test when it does not come.
+func tgWait[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+		panic("unreachable")
+	}
+}
+
 // tgServer stands in for GitHub: the team listing of a repository and the endpoint of a single grant. The single
 // endpoint always answers with the role `triage`, so a test can tell which of the two a read used.
 type tgServer struct {
@@ -36,7 +67,8 @@ type tgServer struct {
 	perPage    int
 	listStatus int
 	listDelay  time.Duration
-	limited    int // listings to refuse because the primary rate limit is exhausted, for up to 2 s
+	hold       *tgHold // when set, listings do not answer until it is released
+	limited    int     // listings to refuse because the primary rate limit is exhausted, for up to 2 s
 	renamed    map[string]string
 	single     int // status of the single endpoint, 200 when 0
 	repoStatus int // status of the repository endpoint, 200 when 0
@@ -58,10 +90,18 @@ func newTGServer(t *testing.T) *tgServer {
 		s.mu.Lock()
 		s.lists[repo]++
 		status, delay, to, all, perPage := s.listStatus, s.listDelay, s.renamed[repo], s.grants[repo], s.perPage
-		limited := s.limited > 0
+		limited, hold := s.limited > 0, s.hold
 		s.limited--
 		s.mu.Unlock()
 		time.Sleep(delay)
+		if hold != nil {
+			hold.arrived <- struct{}{}
+			select {
+			case <-hold.done:
+			case <-r.Context().Done():
+				return
+			}
+		}
 		if limited {
 			w.Header().Set("X-RateLimit-Limit", "1")
 			w.Header().Set("X-RateLimit-Remaining", "0")
@@ -367,34 +407,30 @@ func TestTeamGrantsClearsTheETagOfAChangedPermission(t *testing.T) {
 
 func TestTeamGrantsReaderStopsWaitingWithItsContext(t *testing.T) {
 	s := newTGServer(t)
-	s.listDelay = 2 * time.Second
+	hold := s.holdListings(t)
 	s.grants["a"] = []tgGrant{{1, "push", "direct"}, {2, "push", "direct"}}
 	owner := s.owner()
-	leader := make(chan error, 1)
-	go func() {
-		_, err := tgRefresh(context.Background(), owner, 1, "a")
-		leader <- err
-	}()
-	for deadline := time.Now().Add(time.Second); ; time.Sleep(time.Millisecond) {
-		if lists, _ := s.counts(); lists > 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the first read did not list the teams")
-		}
+	read := func(ctx context.Context, team int64) <-chan error {
+		done := make(chan error, 1)
+		go func() {
+			_, err := tgRefresh(ctx, owner, team, "a")
+			done <- err
+		}()
+		return done
 	}
+
+	first := read(context.Background(), 1)
+	tgWait(t, hold.arrived, "the listing of the first reader")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	start := time.Now()
-	if _, err := tgRefresh(ctx, owner, 2, "a"); err == nil {
+	if err := tgWait(t, read(ctx, 2), "the cancelled read, with the listing still in flight"); err == nil {
 		t.Error("a cancelled read must fail")
 	}
-	if waited := time.Since(start); waited > time.Second {
-		t.Errorf("the cancelled read waited %s for the listing", waited)
-	}
-	if err := <-leader; err != nil {
+	hold.release()
+	if err := tgWait(t, first, "the first reader"); err != nil {
 		t.Errorf("the other reader must not be affected: %s", err)
 	}
+	s.wantCounts(t, 1, 0)
 }
 
 // After a write the listing is stale for that repository only.
@@ -493,22 +529,25 @@ func TestTeamRepositoryImportUsesSingleRead(t *testing.T) {
 // The first reader lists the teams for the others. When it is cancelled they read their own grant.
 func TestTeamGrantsCancelledFirstReader(t *testing.T) {
 	s := newTGServer(t)
-	s.listDelay = 300 * time.Millisecond
+	hold := s.holdListings(t)
 	s.grants["a"] = []tgGrant{{1, "push", "direct"}, {2, "push", "direct"}}
 	s.grants["b"] = []tgGrant{{1, "push", "direct"}}
 	owner := s.owner()
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	first := make(chan error, 1)
 	go func() {
 		_, err := tgRefresh(ctx, owner, 1, "a")
 		first <- err
 	}()
-	time.Sleep(50 * time.Millisecond)
+	tgWait(t, hold.arrived, "the listing of the first reader")
+	cancel()
+	// Whether this reader comes before or after the end of the cancelled listing, it must read its own grant.
 	wantPermission(t, owner, 2, "a", "triage")
-	if err := <-first; err == nil {
+	if err := tgWait(t, first, "the cancelled reader"); err == nil {
 		t.Error("a cancelled read must fail")
 	}
+	hold.release()
 	wantPermission(t, owner, 1, "b", "push")
 	if owner.teamGrants.failures != 0 {
 		t.Error("a cancelled listing must not count as a failure")
