@@ -2,11 +2,14 @@ package github
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/google/go-github/v81/github"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
 
@@ -14,7 +17,7 @@ func resourceGithubTeamRepository() *schema.Resource {
 	return &schema.Resource{
 		Description: "Manages the associations between teams and repositories.",
 		Create:      resourceGithubTeamRepositoryCreate,
-		Read:        resourceGithubTeamRepositoryRead,
+		ReadContext: resourceGithubTeamRepositoryRead,
 		Update:      resourceGithubTeamRepositoryUpdate,
 		Delete:      resourceGithubTeamRepositoryDelete,
 		Importer: &schema.ResourceImporter{
@@ -82,6 +85,7 @@ func resourceGithubTeamRepositoryCreate(d *schema.ResourceData, meta any) error 
 	permission := d.Get("permission").(string)
 	ctx := context.Background()
 
+	meta.(*Owner).teamGrants.disable(repoName)
 	_, err = client.Teams.AddTeamRepoByID(ctx, //nolint:staticcheck
 		orgId,
 		teamId,
@@ -98,10 +102,14 @@ func resourceGithubTeamRepositoryCreate(d *schema.ResourceData, meta any) error 
 
 	d.SetId(buildTwoPartID(strconv.FormatInt(teamId, 10), repoName))
 
-	return resourceGithubTeamRepositoryRead(d, meta)
+	return readGithubTeamRepository(ctx, d, meta)
 }
 
-func resourceGithubTeamRepositoryRead(d *schema.ResourceData, meta any) error {
+func resourceGithubTeamRepositoryRead(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
+	return diag.FromErr(readGithubTeamRepository(ctx, d, meta))
+}
+
+func readGithubTeamRepository(ctx context.Context, d *schema.ResourceData, meta any) error {
 	err := checkOrganization(meta)
 	if err != nil {
 		return err
@@ -119,14 +127,23 @@ func resourceGithubTeamRepositoryRead(d *schema.ResourceData, meta any) error {
 		return err
 	}
 	orgName := meta.(*Owner).name
-	ctx := context.WithValue(context.Background(), ctxId, d.Id())
+	ctx = context.WithValue(ctx, ctxId, d.Id())
+
+	// An import has no team_id yet, so it takes the single read below, which fills in every attribute.
+	if d.Get("team_id") != "" {
+		if permission, ok := meta.(*Owner).teamGrants.lookup(ctx, client, orgName, repoName, teamId); ok {
+			return d.Set("permission", getPermission(permission))
+		}
+	}
+
 	if !d.IsNewResource() {
 		ctx = context.WithValue(ctx, ctxEtag, d.Get("etag").(string))
 	}
 
 	repo, resp, repoErr := client.Teams.IsTeamRepoByID(ctx, orgId, teamId, orgName, repoName) //nolint:staticcheck
 	if repoErr != nil {
-		if ghErr, ok := repoErr.(*github.ErrorResponse); ok {
+		var ghErr *github.ErrorResponse
+		if errors.As(repoErr, &ghErr) {
 			if ghErr.Response.StatusCode == http.StatusNotModified {
 				return nil
 			}
@@ -137,7 +154,7 @@ func resourceGithubTeamRepositoryRead(d *schema.ResourceData, meta any) error {
 				return nil
 			}
 		}
-		return err
+		return repoErr
 	}
 
 	if err = d.Set("etag", resp.Header.Get("ETag")); err != nil {
@@ -181,6 +198,7 @@ func resourceGithubTeamRepositoryUpdate(d *schema.ResourceData, meta any) error 
 	permission := d.Get("permission").(string)
 	ctx := context.WithValue(context.Background(), ctxId, d.Id())
 
+	meta.(*Owner).teamGrants.disable(repoName)
 	// the go-github library's AddTeamRepo method uses the add/update endpoint from GitHub API
 	_, err = client.Teams.AddTeamRepoByID(ctx, //nolint:staticcheck
 		orgId,
@@ -197,7 +215,7 @@ func resourceGithubTeamRepositoryUpdate(d *schema.ResourceData, meta any) error 
 	}
 	d.SetId(buildTwoPartID(teamIdString, repoName))
 
-	return resourceGithubTeamRepositoryRead(d, meta)
+	return readGithubTeamRepository(ctx, d, meta)
 }
 
 func resourceGithubTeamRepositoryDelete(d *schema.ResourceData, meta any) error {
@@ -220,12 +238,24 @@ func resourceGithubTeamRepositoryDelete(d *schema.ResourceData, meta any) error 
 	orgName := meta.(*Owner).name
 	ctx := context.WithValue(context.Background(), ctxId, d.Id())
 
-	resp, err := client.Teams.RemoveTeamRepoByID(ctx, orgId, teamId, orgName, repoName) //nolint:staticcheck
+	meta.(*Owner).teamGrants.disable(repoName)
+	_, err = client.Teams.RemoveTeamRepoByID(ctx, orgId, teamId, orgName, repoName) //nolint:staticcheck
+	var ghErr *github.ErrorResponse
+	if !errors.As(err, &ghErr) {
+		return err
+	}
 
-	if resp.StatusCode == 404 {
+	switch {
+	case ghErr.Response.StatusCode == http.StatusForbidden && strings.Contains(strings.ToLower(ghErr.Message), "archived"):
+		log.Printf("[INFO] Skipping the removal of team %s from repo %s: the repository is archived", teamIdString, repoName)
+		return nil
+	case ghErr.Response.StatusCode == http.StatusNotFound:
 		log.Printf("[DEBUG] Failed to find team %s to delete for repo: %s.", teamIdString, repoName)
-		repo, _, err := client.Repositories.Get(ctx, orgName, repoName)
+		repo, resp, err := client.Repositories.Get(ctx, orgName, repoName)
 		if err != nil {
+			if resp != nil && resp.StatusCode == http.StatusNotFound {
+				return nil
+			}
 			return err
 		}
 		newRepoName := repo.GetName()
@@ -236,6 +266,7 @@ func resourceGithubTeamRepositoryDelete(d *schema.ResourceData, meta any) error 
 			_, err := client.Teams.RemoveTeamRepoByID(ctx, orgId, teamId, orgName, newRepoName) //nolint:staticcheck
 			return err
 		}
+		return nil
 	}
 
 	return err

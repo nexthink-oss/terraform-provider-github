@@ -1,0 +1,387 @@
+package github
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/go-github/v81/github"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
+)
+
+// tgGrant is how the fake GitHub lists one team of a repository.
+type tgGrant struct {
+	Team       int64  `json:"id"`
+	Permission string `json:"permission"`
+	Source     string `json:"access_source,omitempty"`
+}
+
+// tgServer stands in for GitHub: the team listing of a repository and the endpoint of a single grant. The single
+// endpoint always answers with the role `triage`, so a test can tell which of the two a read used.
+type tgServer struct {
+	*httptest.Server
+
+	mu         sync.Mutex
+	grants     map[string][]tgGrant
+	perPage    int
+	listStatus int
+	listDelay  time.Duration
+	renamed    map[string]string
+	single     int // status of the single endpoint, 200 when 0
+	repoStatus int // status of the repository endpoint, 200 when 0
+	deleteCode int
+	deleteMsg  string
+	lists      map[string]int
+	singles    int
+	deletes    []string
+}
+
+func newTGServer(t *testing.T) *tgServer {
+	t.Helper()
+	s := &tgServer{grants: map[string][]tgGrant{}, renamed: map[string]string{}, lists: map[string]int{}, perPage: 100}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /repos/org/{repo}/teams", func(w http.ResponseWriter, r *http.Request) {
+		repo := r.PathValue("repo")
+		s.mu.Lock()
+		s.lists[repo]++
+		status, delay, to, all, perPage := s.listStatus, s.listDelay, s.renamed[repo], s.grants[repo], s.perPage
+		s.mu.Unlock()
+		time.Sleep(delay)
+		if to != "" {
+			http.Redirect(w, r, "/repos/org/"+to+"/teams", http.StatusMovedPermanently)
+			return
+		}
+		if status != 0 {
+			http.Error(w, `{"message":"refused"}`, status)
+			return
+		}
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		page = max(page, 1)
+		from, end := min((page-1)*perPage, len(all)), min(page*perPage, len(all))
+		if end < len(all) {
+			w.Header().Set("Link", fmt.Sprintf(`<%s%s?page=%d>; rel="next"`, s.URL, r.URL.Path, page+1))
+		}
+		_ = json.NewEncoder(w).Encode(all[from:end])
+	})
+	mux.HandleFunc("GET /repos/org/{repo}", func(w http.ResponseWriter, r *http.Request) {
+		if s.repoStatus != 0 {
+			http.Error(w, `{"message":"repository"}`, s.repoStatus)
+			return
+		}
+		fmt.Fprintf(w, `{"name":%q}`, r.PathValue("repo"))
+	})
+	mux.HandleFunc("/organizations/1/team/{team}/repos/org/{repo}", func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		switch r.Method {
+		case http.MethodPut:
+			w.WriteHeader(http.StatusNoContent)
+		case http.MethodDelete:
+			s.deletes = append(s.deletes, r.PathValue("repo"))
+			if s.deleteCode != 0 {
+				http.Error(w, fmt.Sprintf(`{"message":%q}`, s.deleteMsg), s.deleteCode)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			s.singles++
+			if s.single != 0 {
+				http.Error(w, `{"message":"single"}`, s.single)
+				return
+			}
+			fmt.Fprintf(w, `{"name":%q,"role_name":"triage"}`, r.PathValue("repo"))
+		}
+	})
+	s.Server = httptest.NewServer(mux)
+	t.Cleanup(s.Close)
+	return s
+}
+
+func (s *tgServer) owner() *Owner {
+	client := github.NewClient(nil)
+	client.BaseURL, _ = url.Parse(s.URL + "/")
+	return &Owner{name: "org", id: 1, IsOrganization: true, v3client: client, teamGrants: &teamGrantsCache{}}
+}
+
+// counts returns how many listings and single reads were served.
+func (s *tgServer) counts() (lists, singles int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, n := range s.lists {
+		lists += n
+	}
+	return lists, s.singles
+}
+
+func (s *tgServer) wantCounts(t *testing.T, lists, singles int) {
+	t.Helper()
+	if l, n := s.counts(); l != lists || n != singles {
+		t.Errorf("got %d listings and %d single reads, want %d and %d", l, n, lists, singles)
+	}
+}
+
+func tgState(team int64, repo string) *terraform.InstanceState {
+	id := fmt.Sprintf("%d:%s", team, repo)
+	return &terraform.InstanceState{ID: id, Attributes: map[string]string{
+		"id": id, "team_id": strconv.FormatInt(team, 10), "repository": repo, "permission": "state", "etag": "old",
+	}}
+}
+
+// tgRefresh refreshes a grant as Terraform does and returns its permission, or "" when it left the state.
+func tgRefresh(ctx context.Context, owner *Owner, team int64, repo string) (string, error) {
+	state, diags := resourceGithubTeamRepository().RefreshWithoutUpgrade(ctx, tgState(team, repo), owner)
+	if diags.HasError() {
+		return "", fmt.Errorf("%s", diags[0].Summary)
+	}
+	if state == nil || state.ID == "" {
+		return "", nil
+	}
+	return state.Attributes["permission"], nil
+}
+
+func wantPermission(t *testing.T, owner *Owner, team int64, repo, want string) {
+	t.Helper()
+	got, err := tgRefresh(context.Background(), owner, team, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Errorf("team %d on %s: got permission %q, want %q", team, repo, got, want)
+	}
+}
+
+func TestTeamGrantsListedOncePerRepository(t *testing.T) {
+	s := newTGServer(t)
+	s.grants["a"] = []tgGrant{{1, "push", "direct"}, {2, "Manage", "direct"}, {3, "pull", "direct"}}
+	s.grants["b"] = []tgGrant{{1, "admin", "direct"}}
+	owner := s.owner()
+
+	wantPermission(t, owner, 1, "a", "push")
+	wantPermission(t, owner, 2, "a", "Manage")
+	wantPermission(t, owner, 3, "a", "pull")
+	wantPermission(t, owner, 1, "b", "admin")
+	s.wantCounts(t, 2, 0)
+}
+
+func TestTeamGrantsConcurrentReadersShareOneListing(t *testing.T) {
+	s := newTGServer(t)
+	s.listDelay = 50 * time.Millisecond
+	for i := range int64(20) {
+		s.grants["a"] = append(s.grants["a"], tgGrant{i + 1, "push", "direct"})
+	}
+	owner := s.owner()
+	var wg sync.WaitGroup
+	for i := range int64(20) {
+		wg.Go(func() {
+			if got, err := tgRefresh(context.Background(), owner, i+1, "a"); err != nil || got != "push" {
+				t.Errorf("team %d: got %q, %v", i+1, got, err)
+			}
+		})
+	}
+	wg.Wait()
+	s.wantCounts(t, 1, 0)
+}
+
+func TestTeamGrantsReadsEveryPage(t *testing.T) {
+	s := newTGServer(t)
+	s.perPage = 2
+	s.grants["a"] = []tgGrant{{1, "push", "direct"}, {2, "push", "direct"}, {3, "pull", "direct"}}
+	owner := s.owner()
+	wantPermission(t, owner, 3, "a", "pull")
+	wantPermission(t, owner, 1, "a", "push")
+	s.wantCounts(t, 2, 0)
+}
+
+// Only a direct grant is what the resource manages: anything else is decided by the endpoint of the single grant.
+func TestTeamGrantsFallBackToSingleRead(t *testing.T) {
+	for name, listed := range map[string][]tgGrant{
+		"not listed":        {{9, "push", "direct"}},
+		"organization role": {{1, "push", "organization"}, {9, "push", "direct"}},
+		"no permission":     {{1, "", "direct"}, {9, "push", "direct"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newTGServer(t)
+			s.grants["a"] = listed
+			owner := s.owner()
+			wantPermission(t, owner, 1, "a", "triage")
+			wantPermission(t, owner, 9, "a", "push")
+			s.wantCounts(t, 1, 1)
+		})
+	}
+}
+
+func TestTeamGrantsGrantGoneIsRemovedFromState(t *testing.T) {
+	s := newTGServer(t)
+	s.grants["a"] = []tgGrant{{9, "push", "direct"}}
+	s.single = http.StatusNotFound
+	wantPermission(t, s.owner(), 1, "a", "")
+}
+
+// A server that does not report how a team got its access cannot be served from the listing.
+func TestTeamGrantsWithoutAccessSource(t *testing.T) {
+	s := newTGServer(t)
+	s.grants["a"] = []tgGrant{{1, "push", ""}}
+	wantPermission(t, s.owner(), 1, "a", "triage")
+}
+
+// GitHub redirects the old name of a renamed repository. Only the single read learns the new name.
+func TestTeamGrantsRenamedRepositoryUsesSingleRead(t *testing.T) {
+	s := newTGServer(t)
+	s.renamed["old"] = "new"
+	s.grants["new"] = []tgGrant{{1, "push", "direct"}}
+	wantPermission(t, s.owner(), 1, "old", "triage")
+}
+
+// With retries, a refused listing costs several requests. It must not be tried for every repository.
+func TestTeamGrantsStopsListingAfterRepeatedFailures(t *testing.T) {
+	s := newTGServer(t)
+	s.listStatus = http.StatusForbidden
+	owner := s.owner()
+	for i := range 10 {
+		wantPermission(t, owner, 1, fmt.Sprintf("r%d", i), "triage")
+	}
+	s.wantCounts(t, 3, 10)
+}
+
+func TestTeamGrantsKeepsListingAfterIsolatedFailures(t *testing.T) {
+	s := newTGServer(t)
+	owner := s.owner()
+	for i := range 5 {
+		s.mu.Lock()
+		s.listStatus = http.StatusNotFound
+		s.mu.Unlock()
+		wantPermission(t, owner, 1, fmt.Sprintf("gone%d", i), "triage")
+
+		repo := fmt.Sprintf("ok%d", i)
+		s.mu.Lock()
+		s.listStatus = 0
+		s.grants[repo] = []tgGrant{{1, "push", "direct"}}
+		s.mu.Unlock()
+		wantPermission(t, owner, 1, repo, "push")
+	}
+	s.wantCounts(t, 10, 5)
+}
+
+func TestTeamGrantsReaderStopsWaitingWithItsContext(t *testing.T) {
+	s := newTGServer(t)
+	s.listDelay = 2 * time.Second
+	s.grants["a"] = []tgGrant{{1, "push", "direct"}, {2, "push", "direct"}}
+	owner := s.owner()
+	leader := make(chan error, 1)
+	go func() {
+		_, err := tgRefresh(context.Background(), owner, 1, "a")
+		leader <- err
+	}()
+	for deadline := time.Now().Add(time.Second); ; time.Sleep(time.Millisecond) {
+		if lists, _ := s.counts(); lists > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the first read did not list the teams")
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	if _, err := tgRefresh(ctx, owner, 2, "a"); err == nil {
+		t.Error("a cancelled read must fail")
+	}
+	if waited := time.Since(start); waited > time.Second {
+		t.Errorf("the cancelled read waited %s for the listing", waited)
+	}
+	if err := <-leader; err != nil {
+		t.Errorf("the other reader must not be affected: %s", err)
+	}
+}
+
+// After a write the listing is stale for that repository only.
+func TestTeamGrantsWriteDisablesTheListingOfItsRepository(t *testing.T) {
+	writes := map[string]func(*Owner) error{
+		"update": func(o *Owner) error {
+			r := resourceGithubTeamRepository()
+			return resourceGithubTeamRepositoryUpdate(r.Data(tgState(1, "a")), o)
+		},
+		"create": func(o *Owner) error {
+			r := resourceGithubTeamRepository()
+			return resourceGithubTeamRepositoryCreate(r.Data(tgState(1, "a")), o)
+		},
+		"delete": func(o *Owner) error {
+			r := resourceGithubTeamRepository()
+			return resourceGithubTeamRepositoryDelete(r.Data(tgState(1, "a")), o)
+		},
+		"collaborators": func(o *Owner) error {
+			return matchTeamCollaborators("a", nil, []teamCollaborator{{teamID: 1, permission: "push"}}, o)
+		},
+	}
+	for name, write := range writes {
+		t.Run(name, func(t *testing.T) {
+			s := newTGServer(t)
+			s.grants["a"] = []tgGrant{{1, "push", "direct"}, {2, "push", "direct"}}
+			s.grants["b"] = []tgGrant{{1, "push", "direct"}}
+			owner := s.owner()
+			wantPermission(t, owner, 2, "a", "push")
+			wantPermission(t, owner, 1, "b", "push")
+			if err := write(owner); err != nil {
+				t.Fatal(err)
+			}
+			wantPermission(t, owner, 2, "a", "triage")
+			wantPermission(t, owner, 1, "b", "push")
+		})
+	}
+}
+
+func TestTeamRepositoryReadReportsErrors(t *testing.T) {
+	s := newTGServer(t)
+	s.single = http.StatusInternalServerError
+	owner := s.owner()
+	owner.teamGrants = nil
+	if _, err := tgRefresh(context.Background(), owner, 1, "a"); err == nil {
+		t.Error("a failed read must be an error, not an unchanged state")
+	}
+}
+
+func TestTeamRepositoryDelete(t *testing.T) {
+	for name, tc := range map[string]struct {
+		code    int
+		msg     string
+		repo    int
+		wantErr string
+	}{
+		"deleted":               {},
+		"already gone":          {code: http.StatusNotFound, msg: "Not Found"},
+		"repository gone":       {code: http.StatusNotFound, msg: "Not Found", repo: http.StatusNotFound},
+		"repository unreadable": {code: http.StatusNotFound, msg: "Not Found", repo: http.StatusInternalServerError, wantErr: "repository"},
+		"archived":              {code: http.StatusForbidden, msg: "Repository was archived so is read-only."},
+		"refused":               {code: http.StatusForbidden, msg: "Must have admin rights", wantErr: "Must have admin rights"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newTGServer(t)
+			s.deleteCode, s.deleteMsg, s.repoStatus = tc.code, tc.msg, tc.repo
+			r := resourceGithubTeamRepository()
+			err := resourceGithubTeamRepositoryDelete(r.Data(tgState(1, "a")), s.owner())
+			if tc.wantErr == "" && err != nil {
+				t.Fatalf("unexpected error: %s", err)
+			}
+			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("got error %v, want one with %q", err, tc.wantErr)
+			}
+		})
+	}
+	t.Run("no response", func(t *testing.T) {
+		s := newTGServer(t)
+		owner := s.owner()
+		s.Close()
+		r := resourceGithubTeamRepository()
+		if err := resourceGithubTeamRepositoryDelete(r.Data(tgState(1, "a")), owner); err == nil {
+			t.Error("a connection error must be returned")
+		}
+	})
+}

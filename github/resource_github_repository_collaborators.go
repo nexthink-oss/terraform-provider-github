@@ -405,6 +405,7 @@ func matchTeamCollaborators(repoName string, want []any, has []teamCollaborator,
 	orgID := meta.(*Owner).id
 	owner := meta.(*Owner).name
 	ctx := context.Background()
+	meta.(*Owner).teamGrants.disable(repoName)
 
 	remove := make([]teamCollaborator, 0)
 	for _, hasTeam := range has {
