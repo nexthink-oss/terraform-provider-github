@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/google/go-github/v81/github"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
 
@@ -35,6 +36,7 @@ type tgServer struct {
 	perPage    int
 	listStatus int
 	listDelay  time.Duration
+	limited    int // listings to refuse because the primary rate limit is exhausted, for up to 2 s
 	renamed    map[string]string
 	single     int // status of the single endpoint, 200 when 0
 	repoStatus int // status of the repository endpoint, 200 when 0
@@ -55,8 +57,21 @@ func newTGServer(t *testing.T) *tgServer {
 		s.mu.Lock()
 		s.lists[repo]++
 		status, delay, to, all, perPage := s.listStatus, s.listDelay, s.renamed[repo], s.grants[repo], s.perPage
+		limited := s.limited > 0
+		s.limited--
 		s.mu.Unlock()
 		time.Sleep(delay)
+		if limited {
+			w.Header().Set("X-RateLimit-Limit", "1")
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(time.Now().Unix()+2, 10))
+			http.Error(w, `{"message":"API rate limit exceeded"}`, http.StatusForbidden)
+			return
+		}
+		if r.Header.Get("If-None-Match") != "" {
+			http.Error(w, `{"message":"the list has no ETag in the state"}`, http.StatusBadRequest)
+			return
+		}
 		if to != "" {
 			http.Redirect(w, r, "/repos/org/"+to+"/teams", http.StatusMovedPermanently)
 			return
@@ -103,6 +118,11 @@ func newTGServer(t *testing.T) *tgServer {
 				http.Error(w, `{"message":"single"}`, s.single)
 				return
 			}
+			if r.Header.Get("If-None-Match") == "old" {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("ETag", "new")
 			fmt.Fprintf(w, `{"name":%q,"role_name":"triage"}`, r.PathValue("repo"))
 		}
 	})
@@ -115,6 +135,16 @@ func (s *tgServer) owner() *Owner {
 	client := github.NewClient(nil)
 	client.BaseURL, _ = url.Parse(s.URL + "/")
 	return &Owner{name: "org", id: 1, IsOrganization: true, v3client: client, teamGrants: &teamGrantsCache{}}
+}
+
+// ownerWithTransport uses the transport of the provider: ETag, rate limit and retries.
+func (s *tgServer) ownerWithTransport() *Owner {
+	owner := s.owner()
+	httpClient := &http.Client{Transport: http.DefaultTransport.(*http.Transport).Clone()}
+	client := github.NewClient(LegacyRateLimitedHTTPClient(httpClient, 0, 0, 0, true, map[int]bool{http.StatusForbidden: true}, 1))
+	client.BaseURL = owner.v3client.BaseURL
+	owner.v3client = client
+	return owner
 }
 
 // counts returns how many listings and single reads were served.
@@ -392,6 +422,88 @@ func TestTeamGrantsWriteDisablesTheListingOfItsRepository(t *testing.T) {
 			wantPermission(t, owner, 2, "a", "triage")
 			wantPermission(t, owner, 1, "b", "push")
 		})
+	}
+}
+
+// A wait for the rate limit can take an hour, longer than the default read timeout of the SDK (20 minutes).
+func TestTeamRepositoryReadOutlastsTheReadTimeout(t *testing.T) {
+	s := newTGServer(t)
+	s.limited = 1
+	s.grants["a"] = []tgGrant{{1, "push", "direct"}}
+	r := resourceGithubTeamRepository()
+	timeout := 100 * time.Millisecond
+	prior := tgState(1, "a")
+	if err := (&schema.ResourceTimeout{Read: &timeout}).StateEncode(prior); err != nil {
+		t.Fatal(err)
+	}
+	state, diags := r.RefreshWithoutUpgrade(context.Background(), prior, s.ownerWithTransport())
+	if diags.HasError() {
+		t.Fatal(diags[0].Summary)
+	}
+	if got := state.Attributes["permission"]; got != "push" {
+		t.Errorf("got permission %q, want push", got)
+	}
+	s.wantCounts(t, 2, 0)
+}
+
+// The ETag of the state goes with the single read only, and a 304 leaves the state as it is.
+func TestTeamRepositoryReadSendsTheETagOfTheState(t *testing.T) {
+	s := newTGServer(t)
+	s.grants["a"] = []tgGrant{{9, "push", "direct"}}
+	owner := s.ownerWithTransport()
+	wantPermission(t, owner, 1, "a", "state")
+	wantPermission(t, owner, 9, "a", "push")
+	s.wantCounts(t, 1, 1)
+}
+
+// A refused listing is retried by the transport, and each retry reaches GitHub.
+func TestTeamGrantsStopsListingWithRetries(t *testing.T) {
+	s := newTGServer(t)
+	s.listStatus = http.StatusForbidden
+	owner := s.ownerWithTransport()
+	for i := range 5 {
+		wantPermission(t, owner, 1, fmt.Sprintf("r%d", i), "state")
+	}
+	s.wantCounts(t, 6, 5)
+}
+
+func TestTeamRepositoryImportUsesSingleRead(t *testing.T) {
+	s := newTGServer(t)
+	s.grants["a"] = []tgGrant{{1, "push", "direct"}}
+	state, diags := resourceGithubTeamRepository().RefreshWithoutUpgrade(context.Background(), &terraform.InstanceState{ID: "1:a"}, s.ownerWithTransport())
+	if diags.HasError() {
+		t.Fatal(diags[0].Summary)
+	}
+	for key, want := range map[string]string{"team_id": "1", "repository": "a", "permission": "triage", "etag": "new"} {
+		if got := state.Attributes[key]; got != want {
+			t.Errorf("got %s %q, want %q", key, got, want)
+		}
+	}
+	s.wantCounts(t, 0, 1)
+}
+
+// The first reader lists the teams for the others. When it is cancelled they read their own grant.
+func TestTeamGrantsCancelledFirstReader(t *testing.T) {
+	s := newTGServer(t)
+	s.listDelay = 300 * time.Millisecond
+	s.grants["a"] = []tgGrant{{1, "push", "direct"}, {2, "push", "direct"}}
+	s.grants["b"] = []tgGrant{{1, "push", "direct"}}
+	owner := s.owner()
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	first := make(chan error, 1)
+	go func() {
+		_, err := tgRefresh(ctx, owner, 1, "a")
+		first <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	wantPermission(t, owner, 2, "a", "triage")
+	if err := <-first; err == nil {
+		t.Error("a cancelled read must fail")
+	}
+	wantPermission(t, owner, 1, "b", "push")
+	if owner.teamGrants.failures != 0 {
+		t.Error("a cancelled listing must not count as a failure")
 	}
 }
 

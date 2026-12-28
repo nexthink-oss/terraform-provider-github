@@ -16,9 +16,10 @@ func resourceGithubTeamRepository() *schema.Resource {
 	return &schema.Resource{
 		Description: "Manages the associations between teams and repositories.",
 		Create:      resourceGithubTeamRepositoryCreate,
-		ReadContext: resourceGithubTeamRepositoryRead,
-		Update:      resourceGithubTeamRepositoryUpdate,
-		Delete:      resourceGithubTeamRepositoryDelete,
+		// Without the 20 minutes of ReadContext: a wait for the rate limit can take an hour.
+		ReadWithoutTimeout: resourceGithubTeamRepositoryRead,
+		Update:             resourceGithubTeamRepositoryUpdate,
+		Delete:             resourceGithubTeamRepositoryDelete,
 		Importer: &schema.ResourceImporter{
 			State: func(d *schema.ResourceData, meta any) ([]*schema.ResourceData, error) {
 				teamIdString, username, err := parseTwoPartID(d.Id(), "team_id", "username")

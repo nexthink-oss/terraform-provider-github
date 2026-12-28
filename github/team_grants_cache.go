@@ -24,8 +24,8 @@ var errRepositoryRenamed = errors.New("the repository was renamed")
 // request per repository instead of one per team and repository. It serves the refresh read of github_team_repository.
 //
 // It is only a shortcut. The endpoint of the single grant decides whenever the listing does not show a direct grant:
-// the team is missing or got its access elsewhere (a parent team, an organization role), the listing failed, the
-// repository was renamed, or this provider changed a team grant of the repository.
+// the team is missing (GitHub does not list a team that only inherits the access of its parent) or got its access from
+// an organization role, the listing failed, the repository was renamed, or this provider changed a team grant of the repository.
 //
 // The zero value is ready to use. A nil *teamGrantsCache means "no cache" (tests build Owner literals).
 type teamGrantsCache struct {
