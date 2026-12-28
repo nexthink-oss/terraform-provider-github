@@ -93,6 +93,13 @@ func (rlt *RateLimitTransport) RoundTrip(req *http.Request) (*http.Response, err
 	ghErr := github.CheckResponse(resp)
 	resp.Body = r2
 
+	// The attempt above consumed the body, so a repetition needs a new one. Without it, hand back what GitHub answered.
+	repeat, ok := repeatableRequest(req)
+	if !ok {
+		rlt.smartLock(false)
+		return resp, nil
+	}
+
 	// When you have been limited, use the Retry-After response header to slow down.
 	if arlErr, ok := ghErr.(*github.AbuseRateLimitError); ok {
 		rlt.nextRequestDelay = 0
@@ -104,7 +111,7 @@ func (rlt *RateLimitTransport) RoundTrip(req *http.Request) (*http.Response, err
 		if err != nil {
 			return nil, err
 		}
-		return rlt.RoundTrip(req)
+		return rlt.RoundTrip(repeat)
 	}
 
 	if wait, ok := primaryRateLimitWait(resp, ghErr); ok {
@@ -116,12 +123,30 @@ func (rlt *RateLimitTransport) RoundTrip(req *http.Request) (*http.Response, err
 		if err != nil {
 			return nil, err
 		}
-		return rlt.RoundTrip(req)
+		return rlt.RoundTrip(repeat)
 	}
 
 	rlt.smartLock(false)
 
 	return resp, nil
+}
+
+// repeatableRequest returns a copy of req with an unread body, and false if the body cannot be read again. net/http only
+// rewinds the body by itself when it fails to reuse a connection, so a repetition must not depend on that.
+func repeatableRequest(req *http.Request) (*http.Request, bool) {
+	if req.Body == nil || req.Body == http.NoBody {
+		return req, true
+	}
+	if req.GetBody == nil {
+		return nil, false
+	}
+	body, err := req.GetBody()
+	if err != nil {
+		return nil, false
+	}
+	repeat := req.WithContext(req.Context())
+	repeat.Body = body
+	return repeat, true
 }
 
 // primaryRateLimitWait returns how long to wait before repeating a request that GitHub refused because of the primary rate
