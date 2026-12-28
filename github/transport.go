@@ -107,12 +107,11 @@ func (rlt *RateLimitTransport) RoundTrip(req *http.Request) (*http.Response, err
 		return rlt.RoundTrip(req)
 	}
 
-	if reset, ok := primaryRateLimitReset(resp, ghErr); ok {
+	if wait, ok := primaryRateLimitWait(resp, ghErr); ok {
 		rlt.nextRequestDelay = 0
-		retryAfter := time.Until(reset)
 		log.Printf("[DEBUG] Rate limit %s reached, sleeping for %s (until %s) before retrying",
-			resp.Header.Get("X-RateLimit-Limit"), retryAfter, reset)
-		err := sleepCtx(req.Context(), retryAfter)
+			resp.Header.Get("X-RateLimit-Limit"), wait, time.Now().Add(wait))
+		err := sleepCtx(req.Context(), wait)
 		rlt.smartLock(false)
 		if err != nil {
 			return nil, err
@@ -125,20 +124,32 @@ func (rlt *RateLimitTransport) RoundTrip(req *http.Request) (*http.Response, err
 	return resp, nil
 }
 
-// primaryRateLimitReset returns when the primary rate limit resets, if that limit is why GitHub refused the request.
-// GitHub answers with a 403 or a 429, and go-github only makes a RateLimitError of the 403.
-func primaryRateLimitReset(resp *http.Response, ghErr error) (time.Time, bool) {
-	if rlErr, ok := ghErr.(*github.RateLimitError); ok {
-		return rlErr.Rate.Reset.Time, true
-	}
-	if resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("X-RateLimit-Remaining") != "0" {
-		return time.Time{}, false
-	}
+// primaryRateLimitWait returns how long to wait before repeating a request that GitHub refused because of the primary rate
+// limit, and false if that was not the reason. GitHub answers with a 403 or a 429, and go-github only makes a
+// RateLimitError of the 403.
+//
+// It waits for the reset or for Retry-After, whichever is later. If neither is in the future (the clocks may differ), it
+// waits the minute that GitHub asks for in that case, so that the request is not repeated in a tight loop.
+func primaryRateLimitWait(resp *http.Response, ghErr error) (time.Duration, bool) {
 	reset, err := strconv.ParseInt(resp.Header.Get("X-RateLimit-Reset"), 10, 64)
-	if err != nil || reset <= 0 {
-		return time.Time{}, false
+	validReset := err == nil && reset > 0
+	if _, ok := ghErr.(*github.RateLimitError); !ok {
+		if resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("X-RateLimit-Remaining") != "0" || !validReset {
+			return 0, false
+		}
 	}
-	return time.Unix(reset, 0), true
+
+	var wait time.Duration
+	if validReset {
+		wait = time.Until(time.Unix(reset, 0))
+	}
+	if seconds, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil {
+		wait = max(wait, time.Duration(seconds)*time.Second)
+	}
+	if wait <= 0 {
+		wait = time.Minute
+	}
+	return wait, true
 }
 
 // smartLock wraps the mutex locking system and performs its operation via a boolean input for locking and unlocking.

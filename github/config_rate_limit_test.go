@@ -2,9 +2,11 @@ package github
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -88,6 +90,49 @@ func TestLegacyRateLimiterReturnsA429WithoutAPrimaryLimit(t *testing.T) {
 				t.Errorf("got %d requests, want 1", requests)
 			}
 		})
+	}
+}
+
+// The reset alone can be too short a wait: it may have passed already, or GitHub may ask for more with Retry-After.
+func TestLegacyRateLimiterDoesNotRepeatTooSoon(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusTooManyRequests} {
+		for name, tc := range map[string]struct {
+			reset      time.Duration
+			retryAfter string
+		}{
+			"reset in the past":              {reset: -time.Minute},
+			"Retry-After longer than reset":  {reset: time.Second, retryAfter: "60"},
+			"Retry-After, reset in the past": {reset: -time.Minute, retryAfter: "60"},
+		} {
+			t.Run(strconv.Itoa(status)+" "+name, func(t *testing.T) {
+				t.Parallel()
+				var requests atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					requests.Add(1)
+					w.Header().Set("X-RateLimit-Remaining", "0")
+					w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(time.Now().Add(tc.reset).Unix(), 10))
+					if tc.retryAfter != "" {
+						w.Header().Set("Retry-After", tc.retryAfter)
+					}
+					w.WriteHeader(status)
+				}))
+				defer server.Close()
+
+				config := Config{BaseURL: server.URL + "/", RateLimiter: "legacy", ParallelRequests: true}
+				client, err := config.NewRESTClient(config.AnonymousHTTPClient())
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+				defer cancel()
+				if _, _, err := client.Repositories.Get(ctx, "org", "a"); !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("got %v, want it to be waiting when the context ends", err)
+				}
+				if got := requests.Load(); got != 1 {
+					t.Errorf("got %d requests, want 1", got)
+				}
+			})
+		}
 	}
 }
 
