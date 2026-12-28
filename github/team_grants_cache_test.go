@@ -770,3 +770,31 @@ func TestTeamRepositoryWriteDropsTheOldETag(t *testing.T) {
 		t.Errorf("got permission %q, want triage, the one in GitHub", got)
 	}
 }
+
+// GitHub ignores the case of a repository name, and the team list does not report a change of case. A replacement with
+// create_before_destroy would grant the access and then revoke it.
+func TestTeamRepositoryChangeOfCaseIsNotAReplacement(t *testing.T) {
+	r := resourceGithubTeamRepository()
+	for configured, wantReplace := range map[string]bool{"MyRepo": false, "myrepo": false, "other": true} {
+		t.Run(configured, func(t *testing.T) {
+			s := newTGServer(t)
+			s.grants["MyRepo"] = []tgGrant{{1, "push", "direct"}}
+			owner := s.owner()
+			state, diags := r.RefreshWithoutUpgrade(context.Background(), tgState(1, "MyRepo"), owner)
+			if diags.HasError() {
+				t.Fatal(diags[0].Summary)
+			}
+			config := terraform.NewResourceConfigRaw(map[string]any{"team_id": "1", "repository": configured, "permission": "push"})
+			diff, err := r.Diff(context.Background(), state, config, owner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := diff != nil && diff.RequiresNew(); got != wantReplace {
+				t.Errorf("got replacement %v, want %v: %v", got, wantReplace, diff)
+			}
+			if !wantReplace && diff != nil && !diff.Empty() {
+				t.Errorf("got a diff, want none: %v", diff)
+			}
+		})
+	}
+}

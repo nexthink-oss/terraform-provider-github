@@ -45,10 +45,12 @@ func resourceGithubTeamRepository() *schema.Resource {
 				Description: "ID or slug of team",
 			},
 			"repository": {
-				Type:        schema.TypeString,
-				Required:    true,
-				ForceNew:    true,
-				Description: "The repository to add to the team.",
+				Type:     schema.TypeString,
+				Required: true,
+				ForceNew: true,
+				// GitHub ignores the case. A replacement with create_before_destroy would grant the access and then revoke it.
+				DiffSuppressFunc: caseInsensitive(),
+				Description:      "The repository to add to the team.",
 			},
 			"permission": {
 				Type:        schema.TypeString,
