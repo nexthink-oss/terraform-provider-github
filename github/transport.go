@@ -278,6 +278,11 @@ func (t *RetryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			return resp, err
 		}
 
+		// The rate limiter refused the request without sending it: retrying cannot succeed before the limit resets.
+		if resp == nil && isRateLimitError(err) {
+			return nil, err
+		}
+
 		// The last attempt has nothing to wait for: hand back what GitHub answered, even if the context is done by now.
 		if retry == t.maxRetries {
 			break
