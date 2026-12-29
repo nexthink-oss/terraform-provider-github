@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gofri/go-github-ratelimit/v2/github_ratelimit/github_primary_ratelimit"
 	"github.com/google/go-github/v81/github"
 )
 
@@ -797,5 +798,38 @@ func TestRetryTransportLastAnswerIsNotLostToTheContext(t *testing.T) {
 	}
 	if stub.bodies[1].closed.Load() {
 		t.Error("the body of the response handed back was closed")
+	}
+}
+
+// limitReachedRoundTripper refuses every call the way the modern rate limiter does once the primary limit is reached:
+// with an error and no response.
+type limitReachedRoundTripper struct {
+	calls atomic.Int32
+}
+
+func (l *limitReachedRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	l.calls.Add(1)
+	return nil, &github_primary_ratelimit.RateLimitReachedError{Request: req}
+}
+
+// A request that the rate limiter refuses fails at once: retrying it would only add the delay of every retry.
+func TestRetryTransportDoesNotRetryWhatTheRateLimiterRefuses(t *testing.T) {
+	limiter := &limitReachedRoundTripper{}
+	rt := NewRetryTransport(limiter, WithMaxRetries(3), WithRetryDelay(time.Millisecond))
+
+	req, err := http.NewRequest(http.MethodGet, "http://example.invalid/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := rt.RoundTrip(req)
+	if resp != nil {
+		t.Errorf("got the response %v, want none", resp.Status)
+	}
+	var limitErr *github_primary_ratelimit.RateLimitReachedError
+	if !errors.As(err, &limitErr) {
+		t.Errorf("got the error %v, want the one of the rate limiter", err)
+	}
+	if got := limiter.calls.Load(); got != 1 {
+		t.Errorf("the transport was called %d times, want 1", got)
 	}
 }
