@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
@@ -92,6 +93,13 @@ func (rlt *RateLimitTransport) RoundTrip(req *http.Request) (*http.Response, err
 	ghErr := github.CheckResponse(resp)
 	resp.Body = r2
 
+	// The attempt above consumed the body, so a repetition needs a new one. Without it, hand back what GitHub answered.
+	repeat, ok := repeatableRequest(req)
+	if !ok {
+		rlt.smartLock(false)
+		return resp, nil
+	}
+
 	// When you have been limited, use the Retry-After response header to slow down.
 	if arlErr, ok := ghErr.(*github.AbuseRateLimitError); ok {
 		rlt.nextRequestDelay = 0
@@ -103,25 +111,70 @@ func (rlt *RateLimitTransport) RoundTrip(req *http.Request) (*http.Response, err
 		if err != nil {
 			return nil, err
 		}
-		return rlt.RoundTrip(req)
+		return rlt.RoundTrip(repeat)
 	}
 
-	if rlErr, ok := ghErr.(*github.RateLimitError); ok {
+	if wait, ok := primaryRateLimitWait(resp, ghErr); ok {
 		rlt.nextRequestDelay = 0
-		retryAfter := time.Until(rlErr.Rate.Reset.Time)
-		log.Printf("[DEBUG] Rate limit %d reached, sleeping for %s (until %s) before retrying",
-			rlErr.Rate.Limit, retryAfter, time.Now().Add(retryAfter))
-		err := sleepCtx(req.Context(), retryAfter)
+		log.Printf("[DEBUG] Rate limit %s reached, sleeping for %s (until %s) before retrying",
+			resp.Header.Get("X-RateLimit-Limit"), wait, time.Now().Add(wait))
+		err := sleepCtx(req.Context(), wait)
 		rlt.smartLock(false)
 		if err != nil {
 			return nil, err
 		}
-		return rlt.RoundTrip(req)
+		return rlt.RoundTrip(repeat)
 	}
 
 	rlt.smartLock(false)
 
 	return resp, nil
+}
+
+// repeatableRequest returns a copy of req with an unread body, and false if the body cannot be read again. net/http only
+// rewinds the body by itself when it fails to reuse a connection, so a repetition must not depend on that.
+func repeatableRequest(req *http.Request) (*http.Request, bool) {
+	if req.Body == nil || req.Body == http.NoBody {
+		return req, true
+	}
+	if req.GetBody == nil {
+		return nil, false
+	}
+	body, err := req.GetBody()
+	if err != nil {
+		return nil, false
+	}
+	repeat := req.WithContext(req.Context())
+	repeat.Body = body
+	return repeat, true
+}
+
+// primaryRateLimitWait returns how long to wait before repeating a request that GitHub refused because of the primary rate
+// limit, and false if that was not the reason. GitHub answers with a 403 or a 429, and go-github only makes a
+// RateLimitError of the 403.
+//
+// It waits for the reset or for Retry-After, whichever is later. If neither is in the future (the clocks may differ), it
+// waits the minute that GitHub asks for in that case, so that the request is not repeated in a tight loop.
+func primaryRateLimitWait(resp *http.Response, ghErr error) (time.Duration, bool) {
+	reset, err := strconv.ParseInt(resp.Header.Get("X-RateLimit-Reset"), 10, 64)
+	validReset := err == nil && reset > 0
+	if _, ok := ghErr.(*github.RateLimitError); !ok {
+		if resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("X-RateLimit-Remaining") != "0" || !validReset {
+			return 0, false
+		}
+	}
+
+	var wait time.Duration
+	if validReset {
+		wait = time.Until(time.Unix(reset, 0))
+	}
+	if seconds, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil {
+		wait = max(wait, time.Duration(seconds)*time.Second)
+	}
+	if wait <= 0 {
+		wait = time.Minute
+	}
+	return wait, true
 }
 
 // smartLock wraps the mutex locking system and performs its operation via a boolean input for locking and unlocking.

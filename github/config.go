@@ -137,6 +137,11 @@ func (c *Config) NewRESTClient(client *http.Client) (*github.Client, error) {
 
 	v3client.BaseURL = uv3
 
+	// go-github refuses a request without sending it once an answer has said that no requests are left. The legacy rate
+	// limiter waits for the reset instead, but only when the request reaches it. The modern one does not wait for the
+	// primary limit, so there the check saves requests that would fail anyway.
+	v3client.DisableRateLimitCheck = c.RateLimiter != "modern"
+
 	return v3client, nil
 }
 
